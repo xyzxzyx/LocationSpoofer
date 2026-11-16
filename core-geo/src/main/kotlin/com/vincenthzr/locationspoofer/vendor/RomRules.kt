@@ -8,6 +8,17 @@ package com.vincenthzr.locationspoofer.vendor
  * 新增一个家族：在 [RomFamily] 加一项、在 [familyOf] 加识别条件（需要读新的系统属性时同步加到 [PROBED_PROPS]）。
  */
 object RomRules {
+    /**
+     * ColorOS 16 真机属性形如 `V16.0.0`；同时限定 Android API，避免把该版本的私有服务类名
+     * 套用到更早或更新的 ColorOS 上。
+     */
+    fun isColorOs16(p: VendorProfile): Boolean {
+        val version = p.prop("ro.build.version.oplusrom")
+            .ifBlank { p.prop("ro.build.version.opporom") }
+        val major = version.dropWhile { !it.isDigit() }.takeWhile { it.isDigit() }.toIntOrNull()
+        return familyOf(p) == RomFamily.COLOROS && p.sdkInt == 36 && major == 16
+    }
+
     /** 采集设备画像时会尝试读取的系统属性——各 OEM 用来标识自身 ROM 与版本的关键属性都放这里。 */
     val PROBED_PROPS = listOf(
         // 小米 HyperOS / MIUI

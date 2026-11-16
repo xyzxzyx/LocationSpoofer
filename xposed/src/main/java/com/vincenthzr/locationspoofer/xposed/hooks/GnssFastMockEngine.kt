@@ -15,10 +15,16 @@ import java.util.concurrent.ConcurrentHashMap
  * 2. 零 GC 预计算轨道矩阵: 预分配多星座结构体，基于时间戳步进计算平滑轨道与可信 C/N0，不再每秒创建数百个 Random 实例。
  * 3. 1Hz 原子快照缓存: 无论系统 GNSS 回调触发频率多高 (10Hz~20Hz)，均以纳秒级极速直接复用 1 秒内的预构建快照对象。
  * 4. 全版本覆盖: 深度兼容 Android 11+ (GnssStatus.Builder), Android 7~10 (GnssStatus 内部结构), 以及 Legacy GpsStatus。
+ *
+ * 失败语义（重要，针对小米 HyperOS 等 ROM 的字段/签名漂移）:
+ * - Builder.addSatellite 先按标准 12 参签名解析，失败后按"方法名 + 参数个数"兜底（12/10 参），
+ *   避免 ROM 改签名导致整套伪造静默失效（实测某 ROM 上抛 819 次异常）。
+ * - 任何路径失败时返回 null，**绝不回退返回系统传入的真实 GnssStatus 对象**（真实星历会泄漏真实位置）；
+ *   调用方拿到 null 后抑制本次回调，让 App 保持上一帧伪造状态。
+ * - 就地写字段的方案 B 只允许发生在调用方显式传入可写目标的场景（Android 7~10 无 Builder 的老设备），
+ *   新 ROM（Builder 可用）一律新建对象，禁止污染系统共享的真实对象。
  */
 object GnssFastMockEngine {
-
-    private const val MAX_SATELLITES = 32
 
     /**
      * GnssStatus 把每颗卫星的 svid、星座类型、标志位打包进一个 int，Android 11 起位宽变了：
@@ -43,81 +49,32 @@ object GnssFastMockEngine {
     )
 
     fun buildLegacySvArrays(requestedCount: Int, enableJitter: Boolean): LegacySvArrays {
-        val count = requestedCount.coerceIn(4, minOf(MAX_SATELLITES, CONSTELLATION_TYPES.size))
         val timeStep = System.currentTimeMillis() / 1000L
+        val rows = GnssConstellationTable.svRows(requestedCount, timeStep, enableJitter)
+        val count = rows.size
         val svidWithFlags = IntArray(count)
         val cn0s = FloatArray(count)
         val elevations = FloatArray(count)
         val azimuths = FloatArray(count)
         val carrierFreqs = FloatArray(count)
         val basebandCn0s = FloatArray(count)
-        for (i in 0 until count) {
-            val type = CONSTELLATION_TYPES[i]
-            val driftStep = ((timeStep + i * 3) % 360).toFloat()
-            val elevation = (BASE_ELEVATIONS[i] + (driftStep % 10 - 5)).coerceIn(16f, 88f)
-            val jitter = if (enableJitter) JITTER_TABLE[(timeStep.toInt() + i) and 15] else 0f
-            val cn0 = (34f + (elevation / 90f) * 8f + jitter).coerceIn(30f, 43.5f)
+        for ((i, row) in rows.withIndex()) {
             var flags = 1 or 2 or 8 // 有星历 | 有历书 | 有载波频率
-            if (elevation > 18f) flags = flags or 4 // 参与定位
+            if (row.usedInFix) flags = flags or 4 // 参与定位
             if (android.os.Build.VERSION.SDK_INT >= 30) flags = flags or 16 // 有基带载噪比
-            svidWithFlags[i] = packSvidWithFlags(SVID_LIST[i], type, flags)
-            cn0s[i] = cn0
-            elevations[i] = elevation
-            azimuths[i] = (BASE_AZIMUTHS[i] + driftStep * 0.1f) % 360f
-            carrierFreqs[i] = when (type) {
-                5 -> 1561098000f
-                3 -> 1602000000f
+            svidWithFlags[i] = packSvidWithFlags(row.svid, row.constellation, flags)
+            cn0s[i] = row.cn0
+            elevations[i] = row.elevation
+            azimuths[i] = row.azimuth
+            carrierFreqs[i] = when (row.constellation) {
+                GnssConstellationTable.BDS -> 1561098000f
+                GnssConstellationTable.GLONASS -> 1602000000f
                 else -> 1575420000f
             }
-            basebandCn0s[i] = cn0 - 2.5f
+            basebandCn0s[i] = row.cn0 - 2.5f
         }
         return LegacySvArrays(count, svidWithFlags, cn0s, elevations, azimuths, carrierFreqs, basebandCn0s)
     }
-
-    // 预置可信多星座模板 (GPS=1, GLONASS=3, BDS=5, GALILEO=6)
-    private val CONSTELLATION_TYPES = intArrayOf(
-        // BDS (北斗) - 亚太区域主力
-        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
-        // GPS
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        // GLONASS
-        3, 3, 3, 3,
-        // Galileo
-        6, 6, 6, 6
-    )
-
-    private val SVID_LIST = intArrayOf(
-        // BDS SVIDs (1-35)
-        1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 13, 14,
-        // GPS SVIDs (1-32)
-        1, 3, 6, 7, 8, 9, 11, 14, 17, 19, 21, 22,
-        // GLONASS SVIDs (1-24)
-        1, 2, 3, 4,
-        // Galileo SVIDs (1-36)
-        1, 2, 3, 5
-    )
-
-    // 预置基准仰角 (度)
-    private val BASE_ELEVATIONS = floatArrayOf(
-        78f, 65f, 54f, 42f, 38f, 72f, 58f, 49f, 33f, 61f, 45f, 29f,
-        82f, 69f, 51f, 44f, 36f, 75f, 63f, 47f, 31f, 59f, 41f, 25f,
-        55f, 43f, 35f, 28f,
-        60f, 48f, 39f, 22f
-    )
-
-    // 预置基准方位角 (度)
-    private val BASE_AZIMUTHS = floatArrayOf(
-        12f, 45f, 78f, 112f, 145f, 178f, 212f, 245f, 278f, 312f, 335f, 25f,
-        35f, 68f, 95f, 132f, 165f, 198f, 232f, 265f, 298f, 325f, 15f, 52f,
-        85f, 175f, 265f, 345f,
-        45f, 135f, 225f, 315f
-    )
-
-    // 预置平滑微扰动表 (循环索引，避免 Math.random() 开销)
-    private val JITTER_TABLE = floatArrayOf(
-        -0.8f, 0.5f, 1.2f, -0.3f, 0.9f, -1.1f, 0.4f, -0.6f,
-        1.1f, -0.9f, 0.7f, -0.4f, 1.3f, -1.2f, 0.3f, -0.2f
-    )
 
     // 缓存区 (零 GC 复用)
     @Volatile
@@ -142,6 +99,7 @@ object GnssFastMockEngine {
         var builderClass: Class<*>? = null
         var builderConstructor: Constructor<*>? = null
         var addSatelliteMethod: Method? = null
+        var addSatelliteParamCount: Int = 12
         var buildMethod: Method? = null
 
         // Android 7-10 GnssStatus Direct Fields
@@ -178,22 +136,8 @@ object GnssFastMockEngine {
                     )
                     if (builderClass != null) {
                         builderConstructor = builderClass!!.getDeclaredConstructor().apply { isAccessible = true }
-                        addSatelliteMethod = builderClass!!.getDeclaredMethod(
-                            "addSatellite",
-                            Int::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                            Float::class.javaPrimitiveType,
-                            Float::class.javaPrimitiveType,
-                            Float::class.javaPrimitiveType,
-                            Boolean::class.javaPrimitiveType,
-                            Boolean::class.javaPrimitiveType,
-                            Boolean::class.javaPrimitiveType,
-                            Boolean::class.javaPrimitiveType,
-                            Float::class.javaPrimitiveType,
-                            Boolean::class.javaPrimitiveType,
-                            Float::class.javaPrimitiveType
-                        ).apply { isAccessible = true }
                         buildMethod = builderClass!!.getDeclaredMethod("build").apply { isAccessible = true }
+                        resolveAddSatellite()
                     }
                 } catch (e: Throwable) {
                     // Ignored on older Android
@@ -233,6 +177,43 @@ object GnssFastMockEngine {
                 isInitialized = true
             }
         }
+
+        /**
+         * 解析 Builder.addSatellite：先按标准 12 参签名（API 31+），
+         * 失败后按"方法名 + 参数个数"兜底扫描（API 30 为 10 参；部分 ROM 会改签名/增删参数），
+         * 避免 ROM 漂移导致整套 GnssStatus 伪造静默失效。
+         */
+        private fun resolveAddSatellite() {
+            val clazz = builderClass ?: return
+            try {
+                addSatelliteMethod = clazz.getDeclaredMethod(
+                    "addSatellite",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType
+                ).apply { isAccessible = true }
+                addSatelliteParamCount = 12
+                return
+            } catch (_: Throwable) {
+            }
+            val candidates = clazz.declaredMethods.filter { it.name == "addSatellite" }
+            val picked = candidates.firstOrNull { it.parameterCount == 12 }
+                ?: candidates.firstOrNull { it.parameterCount == 10 }
+            if (picked != null) {
+                picked.isAccessible = true
+                addSatelliteMethod = picked
+                addSatelliteParamCount = picked.parameterCount
+            }
+        }
     }
 
     private val reflectionHolders = ConcurrentHashMap<ClassLoader, ClassReflectionHolder>()
@@ -248,6 +229,9 @@ object GnssFastMockEngine {
     /**
      * 极速获取或创建 GnssStatus 快照对象
      * 有效期内直接返回原子缓存，耗时 < 0.01ms (纳秒级)
+     *
+     * 失败时返回 null（缓存里也没有历史伪造对象时）：调用方应当抑制本次回调，
+     * 绝不把 [fallbackOriginalObj]（系统传入的真实状态）透传给 App。
      */
     fun getOrCreateSpoofedGnssStatus(
         classLoader: ClassLoader,
@@ -256,7 +240,7 @@ object GnssFastMockEngine {
         fallbackOriginalObj: Any?
     ): Any? {
         val now = System.currentTimeMillis()
-        val count = targetCount.coerceIn(4, MAX_SATELLITES)
+        val count = targetCount.coerceIn(4, GnssConstellationTable.MAX_SATELLITES)
 
         // 1 秒内命中快照直接返回
         val cached = cachedGnssStatusObj
@@ -272,53 +256,53 @@ object GnssFastMockEngine {
 
             val holder = getReflectionHolder(classLoader)
             val timeStep = (now / 1000L)
+            val rows = GnssConstellationTable.svRows(count, timeStep, enableJitter)
 
-            // 方案 A: Android 11+ Builder 极速构建 (全反射句柄已缓存)
+            // 方案 A: Android 11+ Builder 极速构建 (全反射句柄已缓存，签名按参数个数自适应)
             if (holder.builderConstructor != null && holder.addSatelliteMethod != null && holder.buildMethod != null) {
                 try {
                     val builder = holder.builderConstructor!!.newInstance()
                     val addMethod = holder.addSatelliteMethod!!
 
-                    for (i in 0 until count) {
-                        val type = CONSTELLATION_TYPES[i]
-                        val svid = SVID_LIST[i]
-                        val baseElev = BASE_ELEVATIONS[i]
-                        val baseAz = BASE_AZIMUTHS[i]
-
-                        // 平滑仰角与方位角慢速轨道运行
-                        val driftStep = ((timeStep + i * 3) % 360).toFloat()
-                        val elevation = (baseElev + (driftStep % 10 - 5)).coerceIn(16f, 88f)
-                        val azimuth = (baseAz + driftStep * 0.1f) % 360f
-
-                        val jitter = if (enableJitter) JITTER_TABLE[(timeStep.toInt() + i) and 15] else 0f
-                        // 真实满格强信号典型值: 34~43 dB-Hz
-                        val cn0 = (34f + (elevation / 90f) * 8f + jitter).coerceIn(30f, 43.5f)
-                        val usedInFix = elevation > 18f
-
-                        // 真实载波频率: GPS L1 (1575.42 MHz), BDS B1I (1561.098 MHz), GLONASS (1602.0 MHz)
-                        val carrierFreq = when (type) {
-                            5 -> 1561098000f
-                            3 -> 1602000000f
-                            6 -> 1575420000f
+                    for (row in rows) {
+                        val carrierFreq = when (row.constellation) {
+                            GnssConstellationTable.BDS -> 1561098000f
+                            GnssConstellationTable.GLONASS -> 1602000000f
+                            GnssConstellationTable.GALILEO -> 1575420000f
                             else -> 1575420000f
                         }
-                        val basebandCn0 = (cn0 - 2.5f).coerceAtLeast(26f)
+                        val basebandCn0 = (row.cn0 - 2.5f).coerceAtLeast(26f)
 
-                        addMethod.invoke(
-                            builder,
-                            type,
-                            svid,
-                            cn0,
-                            elevation,
-                            azimuth,
-                            true,             // hasEphemeris
-                            true,             // hasAlmanac
-                            usedInFix,        // usedInFix
-                            true,             // hasCarrierFrequency
-                            carrierFreq,      // carrierFrequencyHz
-                            true,             // hasBasebandCn0
-                            basebandCn0       // basebandCn0DbHz
-                        )
+                        val args: Array<Any?> = if (holder.addSatelliteParamCount >= 12) {
+                            arrayOf(
+                                row.constellation,
+                                row.svid,
+                                row.cn0,
+                                row.elevation,
+                                row.azimuth,
+                                true,             // hasEphemeris
+                                true,             // hasAlmanac
+                                row.usedInFix,    // usedInFix
+                                true,             // hasCarrierFrequency
+                                carrierFreq,      // carrierFrequencyHz
+                                true,             // hasBasebandCn0
+                                basebandCn0       // basebandCn0DbHz
+                            )
+                        } else {
+                            arrayOf(
+                                row.constellation,
+                                row.svid,
+                                row.cn0,
+                                row.elevation,
+                                row.azimuth,
+                                true,             // hasEphemeris
+                                true,             // hasAlmanac
+                                row.usedInFix,    // usedInFix
+                                true,             // hasCarrierFrequency
+                                carrierFreq       // carrierFrequencyHz
+                            )
+                        }
+                        addMethod.invoke(builder, *args)
                     }
 
                     val newStatus = holder.buildMethod!!.invoke(builder)
@@ -331,11 +315,10 @@ object GnssFastMockEngine {
                 }
             }
 
-            // 方案 B: Android 7~10 字段直接写入 (零额外实例化)
+            // 方案 B: Android 7~10 字段直接写入（无 Builder 的老设备；写入目标由调用方显式提供，
+            // 新 ROM 传 null 直接跳过——绝不改写系统共享的真实对象）
             if (fallbackOriginalObj != null && holder.countField != null && holder.svidWithFlagsField != null) {
                 try {
-                    holder.countField!!.setInt(fallbackOriginalObj, count)
-
                     val cn0DbHzs = FloatArray(count)
                     val elevations = FloatArray(count)
                     val azimuths = FloatArray(count)
@@ -343,38 +326,26 @@ object GnssFastMockEngine {
                     val carrierFreqs = FloatArray(count)
                     val basebandCn0s = FloatArray(count)
 
-                    for (i in 0 until count) {
-                        val type = CONSTELLATION_TYPES[i]
-                        val svid = SVID_LIST[i]
-                        val baseElev = BASE_ELEVATIONS[i]
-                        val baseAz = BASE_AZIMUTHS[i]
-
-                        val driftStep = ((timeStep + i * 3) % 360).toFloat()
-                        val elevation = (baseElev + (driftStep % 10 - 5)).coerceIn(16f, 88f)
-                        val azimuth = (baseAz + driftStep * 0.1f) % 360f
-                        val jitter = if (enableJitter) JITTER_TABLE[(timeStep.toInt() + i) and 15] else 0f
-                        val cn0 = (34f + (elevation / 90f) * 8f + jitter).coerceIn(30f, 43.5f)
-                        val usedInFix = elevation > 18f
-
-                        val carrierFreq = when (type) {
-                            5 -> 1561098000f
-                            3 -> 1602000000f
-                            6 -> 1575420000f
+                    for ((i, row) in rows.withIndex()) {
+                        val carrierFreq = when (row.constellation) {
+                            GnssConstellationTable.BDS -> 1561098000f
+                            GnssConstellationTable.GLONASS -> 1602000000f
                             else -> 1575420000f
                         }
 
-                        cn0DbHzs[i] = cn0
-                        elevations[i] = elevation
-                        azimuths[i] = azimuth
+                        cn0DbHzs[i] = row.cn0
+                        elevations[i] = row.elevation
+                        azimuths[i] = row.azimuth
                         carrierFreqs[i] = carrierFreq
-                        basebandCn0s[i] = cn0 - 2.5f
+                        basebandCn0s[i] = row.cn0 - 2.5f
 
                         var flags = 1 or 2 // hasEphemeris | hasAlmanac
-                        if (usedInFix) flags = flags or 4
+                        if (row.usedInFix) flags = flags or 4
                         if (android.os.Build.VERSION.SDK_INT >= 30) flags = flags or 16 // 有基带载噪比
-                        svidWithFlags[i] = packSvidWithFlags(svid, type, flags)
+                        svidWithFlags[i] = packSvidWithFlags(row.svid, row.constellation, flags)
                     }
 
+                    holder.countField!!.setInt(fallbackOriginalObj, count)
                     holder.svidWithFlagsField!!.set(fallbackOriginalObj, svidWithFlags)
                     holder.cn0DbHzField?.set(fallbackOriginalObj, cn0DbHzs)
                     holder.elevationsField?.set(fallbackOriginalObj, elevations)
@@ -392,7 +363,8 @@ object GnssFastMockEngine {
             }
         }
 
-        return fallbackOriginalObj
+        // 全部失败：返回 null（调用方抑制回调），绝不回退系统传入的真实 GnssStatus
+        return null
     }
 
     /**
@@ -400,7 +372,7 @@ object GnssFastMockEngine {
      */
     fun getOrCreateSpoofedGpsSatellites(classLoader: ClassLoader, targetCount: Int): Iterable<Any> {
         val now = System.currentTimeMillis()
-        val count = targetCount.coerceIn(4, MAX_SATELLITES)
+        val count = targetCount.coerceIn(4, GnssConstellationTable.MAX_SATELLITES)
 
         val cached = cachedGpsSatelliteList
         if (cached != null && cachedGpsSatCount == count && now - lastGpsSatellitesTimeMs < 1000L) {
@@ -418,32 +390,20 @@ object GnssFastMockEngine {
             }
 
             val timeStep = (now / 1000L)
-            val list = ArrayList<Any>(count)
+            val rows = GnssConstellationTable.svRows(count, timeStep, true)
+            val list = ArrayList<Any>(rows.size)
 
             try {
-                for (i in 0 until count) {
-                    val type = CONSTELLATION_TYPES[i]
-                    val rawSvid = SVID_LIST[i]
-                    val prn = if (type == 3) rawSvid + 64 else rawSvid
-
+                for (row in rows) {
+                    val prn = if (row.constellation == GnssConstellationTable.GLONASS) row.svid + 64 else row.svid
                     val sat = holder.gpsSatelliteConstructor!!.newInstance(prn)
-                    val baseElev = BASE_ELEVATIONS[i]
-                    val baseAz = BASE_AZIMUTHS[i]
-                    val driftStep = ((timeStep + i * 3) % 360).toFloat()
-                    val elevation = (baseElev + (driftStep % 10 - 5)).coerceIn(16f, 88f)
-                    val azimuth = (baseAz + driftStep * 0.1f) % 360f
-                    val jitter = JITTER_TABLE[(timeStep.toInt() + i) and 15]
-                    val snr = (34f + (elevation / 90f) * 8f + jitter).coerceIn(30f, 43.5f)
-                    val usedInFix = elevation > 18f
-
                     holder.satValidField?.setBoolean(sat, true)
                     holder.satHasEphemerisField?.setBoolean(sat, true)
                     holder.satHasAlmanacField?.setBoolean(sat, true)
-                    holder.satUsedInFixField?.setBoolean(sat, usedInFix)
-                    holder.satSnrField?.set(sat, snr)
-                    holder.satElevationField?.set(sat, elevation)
-                    holder.satAzimuthField?.set(sat, azimuth)
-
+                    holder.satUsedInFixField?.setBoolean(sat, row.usedInFix)
+                    holder.satSnrField?.set(sat, row.cn0)
+                    holder.satElevationField?.set(sat, row.elevation)
+                    holder.satAzimuthField?.set(sat, row.azimuth)
                     list.add(sat)
                 }
 

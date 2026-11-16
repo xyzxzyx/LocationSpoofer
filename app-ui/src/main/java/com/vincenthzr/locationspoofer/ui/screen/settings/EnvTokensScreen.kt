@@ -47,7 +47,8 @@ fun EnvTokensScreen(
     isDark: Boolean = isAppInDarkTheme(),
     onClose: () -> Unit
 ) {
-    val context = LocalContext.current
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），回调里直接用
+    val tokenCheckingText = stringResource(R.string.token_checking)
     var localWigleToken by remember(uiState.wigleToken) { mutableStateOf(uiState.wigleToken) }
     var localOpencellidToken by remember(uiState.opencellidToken) { mutableStateOf(uiState.opencellidToken) }
     // 保存后的联网检测结果，显示在保存按钮下面（Toast 最多两行，放不下两个数据源的结果）
@@ -182,7 +183,7 @@ fun EnvTokensScreen(
                             // 保存后立即联网检测，告诉用户 Token 能不能用（查询时随时读取，不用重启）
                             viewModel.setWigleApiToken(localWigleToken.trim())
                             viewModel.setOpencellidApiToken(localOpencellidToken.trim())
-                            tokenCheckResult = context.getString(R.string.token_checking)
+                            tokenCheckResult = tokenCheckingText
                             viewModel.checkEnvTokens(localWigleToken, localOpencellidToken) { result ->
                                 tokenCheckResult = result
                             }

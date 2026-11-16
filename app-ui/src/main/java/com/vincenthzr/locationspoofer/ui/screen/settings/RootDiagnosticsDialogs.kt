@@ -69,6 +69,8 @@ fun RootSetupTestResultDialog(
 ) {
     val context = LocalContext.current
     val copyPlainText = rememberPlainTextCopier()
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），回调里直接用
+    val copiedToClipboardText = stringResource(R.string.copied_to_clipboard)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -173,7 +175,7 @@ fun RootSetupTestResultDialog(
                                 copyPlainText(summary)
                                 Toast.makeText(
                                     context,
-                                    context.getString(R.string.copied_to_clipboard),
+                                    copiedToClipboardText,
                                     Toast.LENGTH_SHORT
                                 ).show()
                             },

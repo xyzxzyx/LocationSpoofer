@@ -62,6 +62,11 @@ fun ManageDataScreen(
     manageDataViewModel: ManageDataViewModel = koinViewModel()
 ) {
     val context = LocalContext.current
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），回调里直接用
+    val favoriteFailedText = stringResource(R.string.favorite_failed)
+    // 带动态参数的格式串：hoist 模板后在回调里 .format(...)
+    val favoritedToastTemplate = stringResource(R.string.favorited_toast)
+    val unfavoritedToastTemplate = stringResource(R.string.unfavorited_toast)
     var mapController by remember { mutableStateOf<AppMapController?>(null) }
     var editingItem by remember { mutableStateOf<CompleteLocation?>(null) }
     var itemToDelete by remember { mutableStateOf<CompleteLocation?>(null) }
@@ -342,17 +347,15 @@ fun ManageDataScreen(
                                 onFavorite = {
                                     viewModel.toggleCollectedLocationFavorite(item.location.id) { result ->
                                         val message = when (result) {
-                                            is FavoriteToggleResult.Added -> context.getString(
-                                                R.string.favorited_toast,
-                                                result.name
-                                            )
+                                        is FavoriteToggleResult.Added -> favoritedToastTemplate.format(
+                                            result.name
+                                        )
 
-                                            is FavoriteToggleResult.Removed -> context.getString(
-                                                R.string.unfavorited_toast,
-                                                result.name
-                                            )
+                                        is FavoriteToggleResult.Removed -> unfavoritedToastTemplate.format(
+                                            result.name
+                                        )
 
-                                            FavoriteToggleResult.Failed -> context.getString(R.string.favorite_failed)
+                                        FavoriteToggleResult.Failed -> favoriteFailedText
                                         }
                                         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                     }

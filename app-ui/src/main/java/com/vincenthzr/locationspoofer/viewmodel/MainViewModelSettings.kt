@@ -7,6 +7,7 @@ import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.data.model.RoutePoint
 import com.vincenthzr.locationspoofer.utils.AltitudeModel
 import com.vincenthzr.locationspoofer.data.model.RoutePlanStage
+import com.vincenthzr.locationspoofer.data.model.SimMode
 import com.vincenthzr.locationspoofer.data.model.AppMapType
 import com.vincenthzr.locationspoofer.data.model.MapEngine
 import com.vincenthzr.locationspoofer.data.model.SearchMode
@@ -59,19 +60,57 @@ internal fun MainViewModel.initialize() {
             else -> null
         }
 
+        // 进程被后台杀死后重开：从持久化的 desired_config 恢复路线会话的界面状态。
+        // Hook 侧会话由 ConfigManager 自动恢复并重发布（不中断），但 UI 此前会硬编码回 IDLE、
+        // routePoints 清空——用户看到"路线数据丢了"，且无法正常停止/暂停这次模拟。
+        // （真机复现 2026-11-16：切后台时间一长出现"丢失路线数据"）
+        var restoredRoutePoints: List<RoutePoint> = emptyList()
+        var restoredRouteMode = false
+        var restoredSimMode = "STILL"
+        var restoredSpeedMs = 0.0
+        if (settingsRepository.isSpoofingActive) {
+            locationRepository.currentConfig()?.let { cfg ->
+                restoredRouteMode = cfg.optBoolean("is_route_mode", false)
+                restoredSimMode = cfg.optString("sim_mode", "STILL")
+                restoredSpeedMs = cfg.optDouble("speed_m_s", 0.0)
+                val arr = cfg.optJSONArray("route_points")
+                if (arr != null && arr.length() >= 2) {
+                    restoredRoutePoints = (0 until arr.length()).mapNotNull { i ->
+                        val p = arr.optJSONObject(i) ?: return@mapNotNull null
+                        val lat = p.optDouble("lat", Double.NaN)
+                        val lng = p.optDouble("lng", Double.NaN)
+                        if (lat.isNaN() || lng.isNaN()) null else RoutePoint(lat, lng)
+                    }
+                }
+            }
+        }
+        val routeStage = when {
+            !settingsRepository.isSpoofingActive -> RoutePlanStage.IDLE
+            restoredRouteMode && restoredRoutePoints.size >= 2 -> RoutePlanStage.RUNNING
+            else -> RoutePlanStage.IDLE
+        }
+
         _uiState.update {
             it.copy(
                 isInitializing = false,
                 isSpoofingActive = settingsRepository.isSpoofingActive,
                 latitudeInput = restoredPosition?.first ?: it.latitudeInput,
                 longitudeInput = restoredPosition?.second ?: it.longitudeInput,
-                routePlanStage = RoutePlanStage.IDLE,
+                routePlanStage = routeStage,
+                // 恢复的路线会话：路点列表与速度档位跟持久化配置对齐；定点/无路线保持 IDLE 清空
+                routePoints = if (routeStage == RoutePlanStage.RUNNING) restoredRoutePoints else emptyList(),
+                routeSimMode = SimMode.entries.firstOrNull { it.name == restoredSimMode } ?: SimMode.WALKING,
+                customSpeedMs = if (restoredSpeedMs > 0.0) restoredSpeedMs else it.customSpeedMs,
                 amapApiKey = settingsRepository.getAmapApiKey(),
                 baiduApiKey = settingsRepository.getBaiduApiKey(),
                 googleApiKey = settingsRepository.getGoogleApiKey(),
                 appSha1 = getAppSignatureSHA1(),
                 checkBetaUpdates = settingsRepository.checkBetaUpdates
             )
+        }
+        // 路线会话恢复后让运动控制器接上持久化的路线推进状态（悬浮摇杆/暂停点），否则摇杆不显示
+        if (routeStage == RoutePlanStage.RUNNING) {
+            motionController.syncFromSpoofingStateIfIdle()
         }
         if (restoredPosition == null) {
             fetchCurrentLocation(context)

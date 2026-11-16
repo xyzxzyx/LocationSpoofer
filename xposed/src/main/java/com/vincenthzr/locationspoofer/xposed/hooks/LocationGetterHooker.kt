@@ -53,7 +53,7 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
                     }
                 }
             }
-            val motion = getCurrentSpoofedMotion(defaultSys)
+            val motion = cachedMotionFor(thisObj, defaultSys)
             if (motion != null) {
                 result = motion.lat
             }
@@ -82,7 +82,7 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
                     }
                 }
             }
-            val motion = getCurrentSpoofedMotion(defaultSys)
+            val motion = cachedMotionFor(thisObj, defaultSys)
             if (motion != null) {
                 result = motion.lng
             }
@@ -98,9 +98,11 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             var result = chain.proceed(chain.args.toTypedArray())
 
             if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
+            val thisObj = chain.thisObject
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
-                result = getJitteredAccuracy()
+                // 与 lat/lng 同帧配对：同一 Location 对象在 TTL 内返回同一个精度值
+                result = cachedAccuracyFor(thisObj)
             }
 
             return@hookMethod result
@@ -127,7 +129,9 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             var result = chain.proceed(chain.args.toTypedArray())
 
             if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
-            val motion = getCurrentSpoofedMotion()
+            val thisObj = chain.thisObject
+            // 速度与坐标系无关，缓存键取固定值，与 lat/lng/accuracy 共用同一帧缓存机制
+            val motion = cachedMotionFor(thisObj, "WGS-84")
             if (motion != null) {
                 result = motion.speed
             }
@@ -156,7 +160,9 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             var result = chain.proceed(chain.args.toTypedArray())
 
             if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
-            val motion = getCurrentSpoofedMotion()
+            val thisObj = chain.thisObject
+            // 航向与坐标系无关，同 getSpeed 用固定缓存键
+            val motion = cachedMotionFor(thisObj, "WGS-84")
             if (motion != null) {
                 result = motion.bearing
             }
@@ -186,7 +192,7 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
 
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
-                val baseAlt = RouteEngine.realisticAltitude(config)
+                val baseAlt = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
                 val enableJitter = config.optBoolean("enable_jitter", true)
                 result = if (enableJitter && baseAlt > 0.0) {
                     // 稍微抖动海拔，真实气压计存在起伏，±0.5米
@@ -309,7 +315,9 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
                     val satCount = config.optInt("satellite_count", 20)
                     bundle.putInt("satellites", satCount)
                     bundle.putInt("satellites_in_view", satCount)
-                    bundle.putInt("satellites_used_in_fix", satCount.coerceAtLeast(12))
+                    // 参与定位数不超过可见数：旧实现 coerceAtLeast(12) 在卫星数 <12 时
+                    // 会写出 used_in_fix > visible 的自相矛盾数据
+                    bundle.putInt("satellites_used_in_fix", satCount.coerceAtLeast(4))
                     bundle.putInt("satellites_visible", satCount)
                     bundle.putBoolean("mockLocation", false)
                     result = bundle

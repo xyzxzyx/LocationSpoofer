@@ -226,7 +226,14 @@ git clone https://github.com/liliwiki/LocationSpoofer.git
 
 # 2. 编译 Debug APK 并直接安装到设备
 ./gradlew installDebug
+
+# 仅产出可分发的 APK（Windows 使用 gradlew.bat）
+./gradlew assembleDebug
 ```
+
+本优化版使用仓库本地的 `local.keystore` 为 Debug / Release 签名；高德、百度、Google 地图
+Key 仍需在应用里按"设置 → 地图配置"自行填写（包名 `com.lili679280.locationspoofer`）。
+适配范围与未验证项以 [ADAPTATION_PROGRESS.md](ADAPTATION_PROGRESS.md) 为准。
 
 ### 2. 权限与激活
 1. 打开 **KernelSU / APatch / Magisk** 管理器，授予 LocationSpoofer **Root 权限**。

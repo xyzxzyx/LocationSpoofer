@@ -447,10 +447,15 @@ class LocationHooker : XposedModule() {
                 deploy("dumpSystemServiceInternals") { dumpSystemServiceInternals(classLoader) }
             }
             deploy("hookSystemLocationService") { hookSystemLocationService(classLoader) }
+            // 系统级 GNSS 卫星派发重写：Oplus 卫星面板等 uid=1000 内部组件与未勾选
+            // App 的星历从 GnssStatusListenerHelper/GnssManagerService 扇出点整批重写
+            deploy("hookSystemGnssSvStatus") { hookGnssSvStatusDispatch(classLoader) }
             deploy("hookSystemWifiService") { hookSystemWifiService(classLoader) }
             deploy("hookSystemConnectivityService") { hookSystemConnectivityService(classLoader) }
             deploy("hookSystemTelephonyRegistry") { hookSystemTelephonyRegistry(classLoader) }
             deploy("hookSystemAppOpsService") { hookSystemAppOpsService(classLoader) }
+            // 系统级步频兜底（重建的 v3 native 引擎）：无需把运动应用加入 LSPosed 作用域
+            deploy("hookSystemAccel") { SystemAccelHooker.onSystemServerReady(earlyCfg) }
         }
 
         if (isPhoneProcess) {
@@ -646,10 +651,26 @@ class LocationHooker : XposedModule() {
                                     lastSpoofedLat = motion.lat
                                     lastSpoofedLng = motion.lng
 
+                                    // 系统级步频兜底：把当前运动速度（门控）与配置推给 native 引擎
+                                    if (isSystemServerProcess) {
+                                        SystemAccelHooker.onMotionTick(motion.speed, newConfig)
+                                    }
+
                                     val basePkg = currentPackageName.substringBefore(":")
                                     if (basePkg == APP_PACKAGE_NAME) {
                                         continue
                                     }
+
+                                    // Root+LSPosed 模式下，system_server 心跳会向本 App 注册的
+                                    // LocationManager 监听器（以及地图 SDK 引擎经其内部监听器转换后的回调）
+                                    // 投递同帧虚假坐标。App 进程内的 dispatchBlock 再直接推送一次是重复投递：
+                                    // 两份坐标来自各自进程独立的 OU 游走（实测相差 ~1.5 米）、时间戳相差
+                                    // 100~250ms，目标 App 算相邻两次回调的瞬时速度得到 6~10 m/s 尖峰，
+                                    // 路线段被校验标红。被系统覆盖的分支跳过，仅保留系统不覆盖的
+                                    // fused（GMS 定位回调不走 LocationManagerService）与步频注入。
+                                    val sysCovered = newConfig.optJSONArray("system_hook_packages")?.let { arr ->
+                                        (0 until arr.length()).any { arr.optString(it) == basePkg }
+                                    } ?: false
 
                                     val cl = currentClassLoader
                                     val nCount = capturedLocationListeners.size
@@ -667,7 +688,7 @@ class LocationHooker : XposedModule() {
                                     val pushSpeed = motion.speed
                                     val pushBearing = motion.bearing
                                     val pushAccuracy = if (isStationary) 2.5f else getJitteredAccuracy()
-                                    val pushAltitude = RouteEngine.realisticAltitude(newConfig)
+                                    val pushAltitude = RouteEngine.realisticAltitude(newConfig, effectiveSessionNow(newConfig))
 
                                     val mainHandler = try {
                                         android.os.Handler(android.os.Looper.getMainLooper())
@@ -677,8 +698,10 @@ class LocationHooker : XposedModule() {
 
                                     val dispatchBlock = Runnable {
                                         if (configWorker !== workerThread) return@Runnable
+                                        // [INSTR-TEMP] App 进程 dispatchBlock 投递探针：与 system_server 心跳同秒投递对比
+                                        XposedBridge.log("[DispatchProbe] tick n=$nCount f=$fCount a=$aCount b=$bCount t=$tCount lat=$pushLat lng=$pushLng time=$timeNow")
                                         // 1. Android Native LocationListener & Consumer
-                                        if (nCount > 0 && cl != null) {
+                                        if (nCount > 0 && cl != null && !sysCovered) {
                                             val listenersToNotify = capturedLocationListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -808,10 +831,11 @@ class LocationHooker : XposedModule() {
                                         }
 
                                         // 2. AMapLocationListener
-                                        if (aCount > 0 && cl != null) {
+                                        if (aCount > 0 && cl != null && !sysCovered) {
                                             val (aMapLat, aMapLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "GCJ-02")
-                                            val aMapPushLat = if (isStationary) aMapLat else getJitteredLocation(aMapLat, aMapLng).first
-                                            val aMapPushLng = if (isStationary) aMapLng else getJitteredLocation(aMapLat, aMapLng).second
+                                            // 一次抽样同时用于 lat/lng：此前拆成两次 getJitteredLocation 调用，
+                                            // lat 与 lng 来自两次不同的抖动步进，组合从未被同时采样过
+                                            val (aMapPushLat, aMapPushLng) = if (isStationary) aMapLat to aMapLng else getJitteredLocation(aMapLat, aMapLng)
                                             val listenersToNotify = capturedAMapListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -902,10 +926,10 @@ class LocationHooker : XposedModule() {
                                         }
 
                                         // 3. BDLocationListener / BDAbstractLocationListener
-                                        if (bCount > 0 && cl != null) {
+                                        if (bCount > 0 && cl != null && !sysCovered) {
                                             val (baiduLat, baiduLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "BD-09")
-                                            val baiduPushLat = if (isStationary) baiduLat else getJitteredLocation(baiduLat, baiduLng).first
-                                            val baiduPushLng = if (isStationary) baiduLng else getJitteredLocation(baiduLat, baiduLng).second
+                                            // 一次抽样同时用于 lat/lng（见 AMap 分支的说明）
+                                            val (baiduPushLat, baiduPushLng) = if (isStationary) baiduLat to baiduLng else getJitteredLocation(baiduLat, baiduLng)
                                             val listenersToNotify = capturedBaiduListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -950,11 +974,11 @@ class LocationHooker : XposedModule() {
                                         }
 
                                         // 4. TencentLocationListener
-                                        if (tCount > 0 && cl != null) {
+                                        if (tCount > 0 && cl != null && !sysCovered) {
                                             try {
                                                 val (tencentLat, tencentLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "GCJ-02")
-                                                val tencentPushLat = if (isStationary) tencentLat else getJitteredLocation(tencentLat, tencentLng).first
-                                                val tencentPushLng = if (isStationary) tencentLng else getJitteredLocation(tencentLat, tencentLng).second
+                                                // 一次抽样同时用于 lat/lng（见 AMap 分支的说明）
+                                                val (tencentPushLat, tencentPushLng) = if (isStationary) tencentLat to tencentLng else getJitteredLocation(tencentLat, tencentLng)
                                                 val tencentLocInterface = Class.forName(
                                                     "com.tencent.map.geolocation.TencentLocation",
                                                     false,

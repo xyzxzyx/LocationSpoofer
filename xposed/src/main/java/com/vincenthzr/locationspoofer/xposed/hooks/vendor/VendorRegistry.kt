@@ -4,6 +4,13 @@ package com.vincenthzr.locationspoofer.xposed.hooks.vendor
 
 import com.vincenthzr.locationspoofer.vendor.VendorProfile
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.AospVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.ColorOsVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.FlymeVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.HyperOsVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.MagicOsVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.OneUiVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.OriginOsVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.versions.ColorOs16Vendor
 import com.vincenthzr.locationspoofer.xposed.utils.XposedBridge
 
 /**
@@ -12,8 +19,8 @@ import com.vincenthzr.locationspoofer.xposed.utils.XposedBridge
  * 共享 Hook 代码只跟这个对象（以及基于它的 [SystemClassLocator]）打交道，不直接引用任何具体的
  * [SystemHookVendor] 实现，从而实现"系统各走各的规则"而调用方无需感知分支：
  * - [classCandidates] —— "当前机型候选 → AOSP 基线候选"合并去重后的类名清单，[SystemClassLocator] 按它逐层查找；
- * - [removedBaseExemptPackages] —— 当前机型要从通用基线豁免名单里移除的包名，供
- *   [com.vincenthzr.locationspoofer.xposed.hooks.SystemHookUtils.EXEMPT_PACKAGES] 使用。
+ * - [additionalExemptPackages] —— 当前厂商自有的系统服务包名，合并进通用豁免名单；
+ * - [removedBaseExemptPackages] —— 当前机型要从通用基线豁免名单里移除的包名。
  *
  * **注册新适配器**：在下面的 [ALL] 列表里加上你的 `object` 即可，选择时按 [SystemHookVendor.priority] 排序。
  */
@@ -23,10 +30,17 @@ object VendorRegistry {
      * 所有已知适配器。顺序不影响选择结果（选择只看 [SystemHookVendor.priority]），
      * 但请把 [AospVendor] 放在最后，直观表达"它是兜底"。
      *
-     * 目前只保留 AOSP 基线（Pixel 实测；vivo 等其他机型也落到它）。以后要给某个系统单独适配，
-     * 新增一个适配器加到这里即可。
+     * 版本级适配器默认比父厂商适配器高 10 个优先级；未匹配具体版本时自动回落到家族适配器，
+     * 任何未覆盖的类候选、豁免规则最终都还能落到 AOSP 基线。
      */
     internal val ALL: List<SystemHookVendor> = listOf(
+        ColorOs16Vendor, // ColorOS 16 / API 36，priority = 100
+        HyperOsVendor, // priority = 100
+        ColorOsVendor,
+        OneUiVendor,
+        OriginOsVendor,
+        MagicOsVendor,
+        FlymeVendor,
         AospVendor, // 兜底基线，priority = Int.MIN_VALUE
     )
 
@@ -72,6 +86,19 @@ object VendorRegistry {
             emptyList()
         }
         return (vendor + AospVendor.classCandidates(component)).distinct()
+    }
+
+    /**
+     * 当前厂商额外豁免的系统包名（见 [SystemHookVendor.additionalExemptPackages]）。
+     * 与 [removedBaseExemptPackages] 一样，首次访问求值并缓存，避免在热路径上反复分配 Set。
+     */
+    val additionalExemptPackages: Set<String> by lazy {
+        try {
+            active.additionalExemptPackages()
+        } catch (t: Throwable) {
+            XposedBridge.log("[Vendor] additionalExemptPackages of ${active.id} threw: $t")
+            emptySet()
+        }
     }
 
     /**

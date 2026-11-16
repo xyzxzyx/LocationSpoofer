@@ -3,6 +3,7 @@ package com.vincenthzr.locationspoofer.data.motion
 import com.vincenthzr.locationspoofer.data.model.RoutePoint
 import com.vincenthzr.locationspoofer.data.repository.LocationRepository
 import com.vincenthzr.locationspoofer.utils.ConfigManager
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -12,9 +13,23 @@ class ConfigMotionSink(
     private val configManager: ConfigManager
 ) : MotionController.MotionSink {
 
+    /**
+     * 局部更新配置，失败（配置尚未发布或写入异常）时重试；
+     * 连续失败说明运动状态（速度 / 路线 / 暂停点）与 Hook 端会分叉，必须记录——
+     * 此前失败被静默吞掉，Hook 端继续按旧 speed_m_s / start_timestamp 积分，位置随时间线性偏离。
+     */
+    private suspend fun patchWithRetry(mutate: (JSONObject) -> Unit): Boolean {
+        repeat(3) { attempt ->
+            if (locationRepository.patchConfig(mutate)) return true
+            delay(50L * (attempt + 1))
+        }
+        android.util.Log.w("ConfigMotionSink", "patchConfig 连续失败 3 次，运动状态可能与 Hook 端不一致")
+        return false
+    }
+
     /** 非路线模式，Xposed 端在两次写入之间按方向和速度推算位置（见 RouteEngine 的 JOYSTICK 分支） */
     override suspend fun writeManual(lat: Double, lng: Double, bearing: Float, speedMs: Double, timestamp: Long) {
-        locationRepository.patchConfig { json ->
+        patchWithRetry { json ->
             configManager.putPosition(json, lat, lng)
             json.put("is_route_mode", false)
             json.put("sim_mode", "JOYSTICK")
@@ -35,7 +50,7 @@ class ConfigMotionSink(
         stopAtDestination: Boolean
     ) {
         val routeArray = JSONArray().apply { points.forEach { put(JSONObject().put("lat", it.lat).put("lng", it.lng)) } }
-        locationRepository.patchConfig { json ->
+        patchWithRetry { json ->
             configManager.putPosition(json, lat, lng)
             json.put("is_route_mode", true)
             json.put("route_points", routeArray)

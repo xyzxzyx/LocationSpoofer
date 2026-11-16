@@ -5,7 +5,7 @@
 
 - Root 模式的模拟在系统服务层进行（Hook 系统进程，对全设备生效，可在软件里指定只模拟哪些应用）。
 - 免 Root 模式走系统的模拟位置接口，结果单独记在"免 Root 模式"表里。
-- 目前只保留 AOSP 基线适配器（`AospVendor`）：Pixel 实测，其他机型也都落到它。原作者的小米 / OPPO / 三星专用适配器已移除。
+- Root 模式按 ROM 家族自动选择适配器：`AospVendor` 是 Pixel 实测的兜底基线；HyperOS / MIUI、ColorOS / OxygenOS、One UI、OriginOS / Funtouch OS、MagicOS / EMUI、Flyme 均有家族适配器，ColorOS 16（Android 16）另有版本级适配器。未实机验证的家族沿用 AOSP 系统服务候选。
 - Root 模式实测时，App"运行模式与适配 → Hook 运行状态"页会列出每个组件是否找到类、方法是否挂上，可作为登记依据。
 - "按系统"表格第一列的系统名会被 App 用来查找"本机状态"（关键字见 `core-geo` 的 `RomFamily.progressKeywords`），改名时注意保留。
 
@@ -20,8 +20,11 @@
 | 系统 | 适配器 | 状态 | 已验证的系统版本 | 备注 |
 |---|---|---|---|---|
 | 原生 AOSP / Pixel | `AospVendor` | ⚠️ | Android 17 | Pixel 8 Pro 实测定位、路线和停止后回到真实位置；Wi-Fi / 基站 / 蓝牙 / 计步未单独验证，见下方"按组件" |
-| vivo OriginOS | 无（免 Root 模式） | ⚠️ | OriginOS 6（Android 16） | V2307A 未 Root 实测，需允许后台高耗电；详见下方"免 Root 模式" |
-| 其他（HyperOS / MIUI、ColorOS / OxygenOS、One UI、MagicOS / EMUI、Flyme） | 无（落到 `AospVendor`） | ❔ | — | 原作者的专用适配器已移除，仅保留 AOSP 基线 |
+| 小米 HyperOS / MIUI | `HyperOsVendor` | ❔ | — | 本版重新引入：沿用 AOSP 系统服务候选，豁免小米自有定位融合组件；尚未在本版真机复验 |
+| OPPO ColorOS / 一加 OxygenOS | `ColorOsVendor` / `ColorOs16Vendor` | ❔ | — | ColorOS 16 候选来自 v3 实机资料；本版未做 Root 模式真机复验，厂商定位组件另行豁免 |
+| 三星 One UI | `OneUiVendor` | ❔ | — | 本版自动命中家族适配器，系统服务候选沿用 AOSP 基线；未实机验证 |
+| vivo OriginOS | `OriginOsVendor`（Root）；无（免 Root 模式） | ⚠️ | OriginOS 6（Android 16） | V2307A 未 Root 实测，需允许后台高耗电；Root 模式未验证，详见下方"免 Root 模式" |
+| 其他（MagicOS / EMUI、Flyme） | `MagicOsVendor` / `FlymeVendor` | ❔ | — | 本版自动命中家族适配器，系统服务候选沿用 AOSP 基线；未实机验证 |
 
 ### 免 Root 模式（vivo V2307A，OriginOS 6，Android 16）
 
@@ -53,6 +56,7 @@
 | 设备 | 系统版本 | 验证日期 | 备注 |
 |---|---|---|---|
 | Pixel 8 Pro (husky) | Android 17 | 2026-10 | LSPosed 2.2.1（API 102），arm64-v8a 调试版 |
+| vivo V2307A | OriginOS 6（Android 16） | 2026-10 | 未 Root，免 Root 模式实测；Root 模式未验证 |
 
 ---
 

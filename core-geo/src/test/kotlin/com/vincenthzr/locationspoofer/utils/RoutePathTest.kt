@@ -39,6 +39,18 @@ class RoutePathTest {
     }
 
     @Test
+    fun `recorded loop with small endpoint gap is treated as closed`() {
+        // 手工/App 录制环形路线：停止点常停在离起点 5~30 米处（原 5 米阈值会误判为折返路线，
+        // 到达端点时位置后退 + bearing 反向 180°，目标 App 校验出负向速度尖峰导致路线段标红）
+        val end = GeoMath.destination(a, 45.0, 6.6)
+        val path = RoutePath(listOf(a, end))
+        assertTrue(path.isClosedLoop)
+        // 越过总长后继续向前，不折返
+        val lap = path.positionAt(path.totalDistance + 3.0, stopAtDestination = false)
+        assertEquals(3.0, GeoMath.distance(a, LatLng(lap.lat, lap.lng)), 0.5)
+    }
+
+    @Test
     fun `stops at the destination when requested`() {
         val path = RoutePath(listOf(a, b))
         val end = path.positionAt(5000.0, stopAtDestination = true)

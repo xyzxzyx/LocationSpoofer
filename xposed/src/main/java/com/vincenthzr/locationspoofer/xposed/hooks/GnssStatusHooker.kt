@@ -26,6 +26,9 @@ import io.github.libxposed.api.*
 /**
  * GNSS 卫星状态与 NMEA 消息拦截模块
  */
+/** GnssStatus 伪造不可用时只记一次日志，避免高频回调刷屏 */
+private var gnssSpoofFailureLogged = false
+
 internal fun LocationHooker.hookGnssStatus(classLoader: ClassLoader) {
     try {
         val locationManagerClazz =
@@ -83,20 +86,35 @@ internal fun LocationHooker.hookGnssStatus(classLoader: ClassLoader) {
                                 clazz,
                                 "onSatelliteStatusChanged"
                             ) { innerChain, innerMethod ->
-                                val statusObj = innerChain.args[0]
                                 val config = readConfig()
                                 if (config != null && config.optBoolean("active", false)) {
                                     val count = config.optInt("satellite_count", 20)
                                     val enableJitter = config.optBoolean("enable_jitter", true)
+                                    // API < 30 没有 Builder，只能在系统传入的对象上就地写字段；
+                                    // 新 ROM（有 Builder）一律传 null，禁止改写系统共享的真实 GnssStatus
+                                    val writeTarget =
+                                        if (android.os.Build.VERSION.SDK_INT < 30) innerChain.args.firstOrNull() else null
                                     val spoofedStatus = GnssFastMockEngine.getOrCreateSpoofedGnssStatus(
                                         classLoader = clazz.classLoader ?: classLoader,
                                         targetCount = count,
                                         enableJitter = enableJitter,
-                                        fallbackOriginalObj = statusObj
+                                        fallbackOriginalObj = writeTarget
                                     )
                                     if (spoofedStatus != null) {
-                                        innerChain.args[0] = spoofedStatus
+                                        // libxposed API 102 的 Chain.getArgs() 是不可变 List，
+                                        // args[0] = x 会抛 UnsupportedOperationException 并吞掉原回调；
+                                        // 必须复制成数组改写后经 proceed(Object[]) 传回
+                                        val outArgs = innerChain.args.toTypedArray()
+                                        outArgs[0] = spoofedStatus
+                                        return@hookAllMethods innerChain.proceed(outArgs)
                                     }
+                                    // 伪造不可用：抑制本次回调，让 App 保持上一帧伪造状态；
+                                    // 透传真实卫星状态等于把真实位置线索原样交出去
+                                    if (!gnssSpoofFailureLogged) {
+                                        gnssSpoofFailureLogged = true
+                                        XposedBridge.log("[GnssStatus] spoof unavailable, real status suppressed for this callback")
+                                    }
+                                    return@hookAllMethods null
                                 }
                                 return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                             }

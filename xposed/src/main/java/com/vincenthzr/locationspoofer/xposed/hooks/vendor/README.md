@@ -6,7 +6,8 @@
 > 本文讲适配层怎么用。怎么在真机上找到某个系统的内部类 / 方法，见 [`xposed/ADAPTATION_GUIDE.md`](../../../../../../../../../ADAPTATION_GUIDE.md)；
 > 各系统的实机验证结果记录在仓库根目录的 [`ADAPTATION_PROGRESS.md`](../../../../../../../../../../ADAPTATION_PROGRESS.md)。
 
-目前只有 `AospVendor` 一个适配器（Pixel 实测），所有机型都落到它。
+AOSP 基线之外，每个 `RomFamily` 都有家族适配器；ColorOS 16 另有版本级适配器。
+所有候选仍会自动追加 `AospVendor` 基线，未实机验证的家族不会改变系统服务的挂载路径。
 
 ---
 
@@ -20,6 +21,7 @@
 
  xposed/hooks/vendor（本目录）
    SystemHookVendor ── 适配器接口；profiles/ 下每个系统一个 object
+   SystemVersionVendor ── 大版本适配器基类，差异透传父厂商适配器
    VendorRegistry ──── 按 priority 选出命中的适配器，选不到时落 AospVendor
    SystemComponent ─── 需要按系统区分类名的系统服务，以及它所在的进程
    SystemClassLocator ─ 按"当前适配器候选 → AOSP 基线候选"逐层查找组件的实现类，结果记进 HookStatus
@@ -37,8 +39,10 @@
 2. `vendor/profiles/` 下新建适配器 `object`：`matches(profile) = profile.family == family`，`priority` 用正数，
    只覆写与 AOSP 基线不同的部分：
    - `classCandidates(component)`：该系统上的实现类名，`VendorRegistry` 会自动在后面接上 AOSP 基线候选；
+   - `additionalExemptPackages()`：厂商自有、不能被模拟的定位融合 / 场景感知服务；
    - `removedBaseExemptPackages()`：通用豁免名单里要改为照常模拟的包名（例如原生系统上的 GMS）。
-3. 在 `VendorRegistry.ALL` 里注册（`AospVendor` 保持在最后），并更新 `VendorRegistryTest`。
+3. 大版本差异可以继承 `SystemVersionVendor`，只覆盖 `matchesVersion` 与少数 `classCandidates`；
+   其余规则透传父适配器。在 `VendorRegistry.ALL` 里注册（`AospVendor` 保持在最后），并更新 `VendorRegistryTest`。
 4. 真机验证：装好后重启，打开 App"运行模式与适配 → Hook 运行状态"，确认每个组件都是"已挂载"。
 5. 在 `ADAPTATION_PROGRESS.md` 登记结果；"按系统"表格第一列要包含 `RomFamily.progressKeywords` 里的关键字，
    App 才能在"本机状态"里查到这一行。

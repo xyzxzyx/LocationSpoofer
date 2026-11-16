@@ -61,12 +61,18 @@ android {
         System.getenv(env)?.takeIf { it.isNotBlank() } ?: keystoreProps.getProperty(prop)?.takeIf { it.isNotBlank() }
 
     val keystorePath = signingValue("KEYSTORE_FILE_PATH", "storeFile")
-    val hasReleaseKeystore = keystorePath != null && file(keystorePath).exists()
+    // keystore.properties 位于仓库根目录，相对路径优先按根目录解析；绝对路径与旧版
+    // 相对 :app 模块的路径也继续兼容，避免构建时静默回落到 Android 默认 debug key。
+    val configuredKeystore = keystorePath?.let { raw ->
+        val rootCandidate = rootProject.file(raw)
+        if (rootCandidate.exists()) rootCandidate else file(raw)
+    }
+    val hasReleaseKeystore = configuredKeystore?.exists() == true
 
     signingConfigs {
         create("release") {
             if (hasReleaseKeystore) {
-                storeFile = file(keystorePath!!)
+                storeFile = configuredKeystore!!
                 storePassword = signingValue("KEYSTORE_PASSWORD", "storePassword")
                 keyAlias = signingValue("KEY_ALIAS", "keyAlias")
                 keyPassword = signingValue("KEY_PASSWORD", "keyPassword")

@@ -179,21 +179,26 @@ fun MainScaffoldScreen(
     // "自动"模式只要高德、百度填了任意一个就不提醒；手动选了某家时提醒填那一家。
     // （Google 地图的显示 Key 走编译期 manifest，这里不检查）
     val context = LocalContext.current
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），LaunchedEffect 里直接用
+    val mapKeyMissingAutoHint = stringResource(R.string.map_key_missing_auto_hint)
+    val mapKeyMissingHintTemplate = stringResource(R.string.map_key_missing_hint)
+    val engineAmapShortText = stringResource(R.string.engine_amap_short)
+    val engineBaiduShortText = stringResource(R.string.engine_baidu_short)
     var hasShownMissingKeyHint by remember { mutableStateOf(false) }
     LaunchedEffect(uiState.isInitializing, uiState.mapEngine) {
         if (uiState.isInitializing || hasShownMissingKeyHint) return@LaunchedEffect
         val missingKeyHint = when (uiState.mapEngine) {
             MapEngine.AUTO ->
                 if (uiState.amapApiKey.isBlank() && uiState.baiduApiKey.isBlank()) {
-                    context.getString(R.string.map_key_missing_auto_hint)
+                    mapKeyMissingAutoHint
                 } else null
             MapEngine.AMAP ->
                 if (uiState.amapApiKey.isBlank()) {
-                    context.getString(R.string.map_key_missing_hint, context.getString(R.string.engine_amap_short))
+                    mapKeyMissingHintTemplate.format(engineAmapShortText)
                 } else null
             MapEngine.BAIDU ->
                 if (uiState.baiduApiKey.isBlank()) {
-                    context.getString(R.string.map_key_missing_hint, context.getString(R.string.engine_baidu_short))
+                    mapKeyMissingHintTemplate.format(engineBaiduShortText)
                 } else null
             MapEngine.GOOGLE -> null
         }

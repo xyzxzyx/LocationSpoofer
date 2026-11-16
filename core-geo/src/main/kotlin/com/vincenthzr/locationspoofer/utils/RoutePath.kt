@@ -43,7 +43,7 @@ object GeoMath {
 /**
  * 一条路线上"已行进距离 → 位置"的映射，App 和 Xposed 两端共用，保证两边对同一距离算出同一位置。
  *
- * 规则：首尾相距 5 米以内视为闭环，走到终点后从起点继续；否则走到终点后原路折返，来回往复。
+ * 规则：首尾相距 30 米以内视为闭环，走到终点后从起点继续；否则走到终点后原路折返，来回往复。
  * stopAtDestination 为真时走到终点就停下。
  */
 class RoutePath(val points: List<LatLng>) {
@@ -55,7 +55,10 @@ class RoutePath(val points: List<LatLng>) {
     }
 
     val totalDistance: Double = if (points.isEmpty()) 0.0 else cumulative.last()
-    val isClosedLoop: Boolean = points.size >= 2 && GeoMath.distance(points.first(), points.last()) <= 5.0
+    // 首尾相距 30 米以内视为闭环：手工/App 录制的环形路线，停止点与起点常有 5~30 米误差，
+    // 原 5 米阈值会把这类路线误判为"折返路线"，导致到达端点时位置后退数米 + bearing 瞬间反向 180°，
+    // 目标 App 按相邻两点算瞬时速度时得到负向尖峰，路线段被校验标红（约每圈一次、规律性出现）。
+    val isClosedLoop: Boolean = points.size >= 2 && GeoMath.distance(points.first(), points.last()) <= 30.0
     val isValid: Boolean get() = points.size >= 2 && totalDistance > 0.0
 
     fun positionAt(distanceTraveled: Double, stopAtDestination: Boolean): Position {

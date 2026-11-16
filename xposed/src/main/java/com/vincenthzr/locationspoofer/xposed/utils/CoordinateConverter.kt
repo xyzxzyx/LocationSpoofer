@@ -120,7 +120,8 @@ internal fun LocationHooker.getAppTargetCoordinate(
     }
 }
 
-/** 抖动的数学模型与免 Root 模式共用，见 [com.vincenthzr.locationspoofer.utils.LocationJitter] */
+/** 抖动的数学模型与免 Root 模式共用，见 [com.vincenthzr.locationspoofer.utils.LocationJitter]；
+ *  偏移与精度是绝对时间的确定性函数：同一时刻所有进程 / 通道算出同一值（旧实现为每进程独立 OU 随机游走） */
 private val jitter = com.vincenthzr.locationspoofer.utils.LocationJitter()
 
 internal fun LocationHooker.getJitteredLocation(
@@ -129,8 +130,13 @@ internal fun LocationHooker.getJitteredLocation(
 ): Pair<Double, Double> {
     val enableJitter = lastConfig?.optBoolean("enable_jitter", true) ?: true
     if (!enableJitter) return Pair(baseLat, baseLng)
-    return jitter.apply(baseLat, baseLng)
+    val (dLat, dLng) = jitter.drift(System.currentTimeMillis() / 1000.0)
+    return Pair(baseLat + dLat, baseLng + dLng)
 }
 
-// 精度值在真实优良室外环境(1.5m-3.5m)微弱起伏，运动与地图软件将判定为满格绿色强信号
-internal fun LocationHooker.getJitteredAccuracy(): Float = jitter.accuracy()
+// 精度值在真实优良室外环境(1.5m-3.5m)微弱起伏，运动与地图软件将判定为满格绿色强信号；
+// enable_jitter=false 时随坐标一同关闭。确定性函数下无需 tick 缓存：同一刻各通道自然一致。
+internal fun LocationHooker.getJitteredAccuracy(): Float {
+    val enableJitter = lastConfig?.optBoolean("enable_jitter", true) ?: true
+    return jitter.accuracy(System.currentTimeMillis() / 1000.0, enableJitter)
+}

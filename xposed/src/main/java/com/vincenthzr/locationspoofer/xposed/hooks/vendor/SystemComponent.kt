@@ -40,6 +40,13 @@ enum class SystemComponent(val process: SystemProcess) {
     /** LocationProviderManager（Android 12+ 底层 provider 管理器） */
     LOCATION_PROVIDER_MANAGER(SystemProcess.SYSTEM_SERVER),
 
+    /**
+     * GNSS 卫星状态派发层（GnssStatusListenerHelper / GnssManagerService 的 onSvStatusChanged
+     * 扇出点）：系统内所有监听者（含 Oplus 卫星面板等 uid=1000 内部组件与未勾选 App）的
+     * 星历都从这里出去，重写这里才能覆盖进程级 Hook 够不到的派发面
+     */
+    GNSS_STATUS_DISPATCH(SystemProcess.SYSTEM_SERVER),
+
     /** WifiServiceImpl（Android 12+ 在 wifi APEX 里） */
     WIFI_SERVICE(SystemProcess.SYSTEM_SERVER),
 

@@ -61,6 +61,11 @@ internal fun LocationHooker.hookWifiScanResults(classLoader: ClassLoader) {
                     false
                 )
             ) return@hookMethod chain.proceed(chain.args.toTypedArray())
+            // mock_wifi=false 时透传真实周边扫描结果（返回空列表会让按周边 Wi-Fi 判网
+            // 的 App / 校园网认证误判无网）
+            if (!config.optBoolean("mock_wifi", true)) {
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
+            }
             val fakeList = java.util.ArrayList<Any>()
             val mockWifi = config.optBoolean("mock_wifi", true)
             val wifiObj = if (mockWifi) config.optJSONObject("wifi_json") else null

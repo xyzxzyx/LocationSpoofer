@@ -141,9 +141,11 @@ internal fun LocationHooker.spoofNmeaMessage(sentence: String): String? {
             fields[4] = lngStr
             fields[5] = lngDir
             if (fields.size > 6) fields[6] = "1" // GPS Fix (Quality indicator)
-            if (fields.size > 7) fields[7] = config.optInt("satellite_count", 18).toString() // Number of satellites
+            // 卫星数与 GnssStatus/GSA/GSV 同口径（coerce 到 4~32）：
+            // satellite_count=0 时 GGA 报 0 颗却带有效定位，自相矛盾
+            if (fields.size > 7) fields[7] = config.optInt("satellite_count", 20).coerceIn(4, 32).toString() // Number of satellites
             if (fields.size > 8) fields[8] = "0.8" // HDOP (High accuracy)
-            if (fields.size > 9) fields[9] = String.format(java.util.Locale.US, "%.1f", RouteEngine.realisticAltitude(config))
+            if (fields.size > 9) fields[9] = String.format(java.util.Locale.US, "%.1f", RouteEngine.realisticAltitude(config, effectiveSessionNow(config)))
             modified = true
         } else if (type.endsWith("GLL") && fields.size >= 5) {
             val (latStr, latDir) = convertToNmeaLatitude(targetLat)
@@ -154,6 +156,19 @@ internal fun LocationHooker.spoofNmeaMessage(sentence: String): String? {
             fields[4] = lngDir
             if (fields.size > 6) fields[6] = "A"
             modified = true
+        } else if (type.endsWith("GSA")) {
+            // GSA（PRN 列表 + DOP）此前原样透传真实芯片数据，与伪造的 GGA/GnssStatus 口径矛盾，
+            // 且真实星历可反推真实位置；统一改写成模拟星座口径（见 NmeaRewrite / GnssConstellationTable）
+            modified = NmeaRewrite.rewriteGsa(fields, config.optInt("satellite_count", 20))
+        } else if (type.endsWith("GSV")) {
+            // GSV（可见卫星仰角/方位/载噪比）同上；句序超出模拟星历或非模拟星座时整句丢弃
+            modified = NmeaRewrite.rewriteGsv(
+                type,
+                fields,
+                config.optInt("satellite_count", 20),
+                System.currentTimeMillis() / 1000L
+            )
+            if (!modified) return null // 允许丢弃消息
         }
 
         if (!modified) return sentence

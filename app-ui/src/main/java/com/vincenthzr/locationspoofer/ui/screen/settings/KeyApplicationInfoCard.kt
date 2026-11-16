@@ -40,12 +40,14 @@ import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 internal fun KeyApplicationInfoCard(appSha1: String, isDark: Boolean) {
     val context = LocalContext.current
     val copyPlainText = rememberPlainTextCopier()
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），copy() 回调里直接用
+    val copiedToClipboardText = stringResource(R.string.copied_to_clipboard)
     var showGuide by remember { mutableStateOf(false) }
 
     fun copy(text: String) {
         if (text.isBlank()) return
         copyPlainText(text)
-        Toast.makeText(context, context.getString(R.string.copied_to_clipboard), Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, copiedToClipboardText, Toast.LENGTH_SHORT).show()
     }
 
     val rowBackground = if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f)

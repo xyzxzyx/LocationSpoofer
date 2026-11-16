@@ -148,7 +148,7 @@ internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
                 var result = chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
-                    result = RouteEngine.realisticAltitude(config)
+                    result = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
                 }
                 return@hookAllMethods result
             }
@@ -229,7 +229,7 @@ internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
                                     try { XposedHelpers.callMethod(amapLoc, "setAccuracy", getJitteredAccuracy()) } catch (_: Throwable) {}
                                     try { XposedHelpers.callMethod(amapLoc, "setSpeed", motion.speed) } catch (_: Throwable) {}
                                     try { XposedHelpers.callMethod(amapLoc, "setBearing", motion.bearing) } catch (_: Throwable) {}
-                                    try { XposedHelpers.callMethod(amapLoc, "setAltitude", RouteEngine.realisticAltitude(config)) } catch (_: Throwable) {}
+                                    try { XposedHelpers.callMethod(amapLoc, "setAltitude", RouteEngine.realisticAltitude(config, effectiveSessionNow(config))) } catch (_: Throwable) {}
                                     try { XposedHelpers.callMethod(amapLoc, "setTime", System.currentTimeMillis()) } catch (_: Throwable) {}
                                     try { XposedHelpers.callMethod(amapLoc, "setSatellites", config.optInt("satellite_count", 20)) } catch (_: Throwable) {}
                                     try { XposedHelpers.callMethod(amapLoc, "setGpsAccuracyStatus", 1) } catch (_: Throwable) {}
@@ -282,10 +282,14 @@ internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
 
             XposedHelpers.hookAllMethods(clientClazz, "setMockEnable") { chain, _ ->
                 val config = readConfig()
-                if (config != null && config.optBoolean("active", false) && chain.args.isNotEmpty()) {
-                    chain.args[0] = true
+                // libxposed API 102 的 Chain.getArgs() 是不可变 List，
+                // 必须复制成数组改写后经 proceed(Object[]) 传回，直接 args[0] = x 会抛
+                // UnsupportedOperationException 并吞掉原调用
+                val outArgs = chain.args.toTypedArray()
+                if (config != null && config.optBoolean("active", false) && outArgs.isNotEmpty()) {
+                    outArgs[0] = true
                 }
-                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                return@hookAllMethods chain.proceed(outArgs)
             }
         } catch (_: Throwable) {}
     }

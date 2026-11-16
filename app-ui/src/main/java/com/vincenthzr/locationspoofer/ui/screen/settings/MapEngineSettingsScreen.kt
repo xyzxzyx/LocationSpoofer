@@ -53,6 +53,8 @@ fun MapEngineSettingsScreen(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），回调里直接用
+    val restartRequiredHintText = stringResource(R.string.restart_required_hint)
     var localAmapApiKey by remember(uiState.amapApiKey) { mutableStateOf(uiState.amapApiKey) }
     var localBaiduApiKey by remember(uiState.baiduApiKey) { mutableStateOf(uiState.baiduApiKey) }
     var localGoogleApiKey by remember(uiState.googleApiKey) { mutableStateOf(uiState.googleApiKey) }
@@ -249,7 +251,7 @@ fun MapEngineSettingsScreen(
                             viewModel.setGoogleApiKey(localGoogleApiKey)
                             Toast.makeText(
                                 context,
-                                context.getString(R.string.restart_required_hint),
+                                restartRequiredHintText,
                                 Toast.LENGTH_SHORT
                             ).show()
                         },

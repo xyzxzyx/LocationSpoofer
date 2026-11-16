@@ -2,8 +2,13 @@ package com.vincenthzr.locationspoofer.xposed.hooks.vendor
 
 import com.vincenthzr.locationspoofer.vendor.RomFamily
 import com.vincenthzr.locationspoofer.vendor.VendorProfile
+import com.vincenthzr.locationspoofer.vendor.VendorScheme
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.AospVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.ColorOsVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.HyperOsVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.versions.ColorOs16Vendor
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,11 +32,46 @@ class VendorRegistryTest {
     }
 
     @Test
-    fun `every family falls back to the aosp baseline`() {
-        assertEquals(listOf("aosp"), VendorRegistry.ALL.map { it.id })
+    fun `every family selects its own vendor`() {
         for ((family, profile) in samples) {
-            assertEquals(family.name, "aosp", VendorRegistry.select(profile).id)
+            assertEquals(family.name, VendorScheme.forFamily(family).id, VendorRegistry.select(profile).id)
+            assertEquals(family.name, family, VendorRegistry.select(profile).family)
         }
+        assertEquals(AospVendor, VendorRegistry.ALL.last())
+    }
+
+    @Test
+    fun `coloros 16 selects its version adapter and falls back for other versions`() {
+        val colorOs16 = VendorProfile("OPPO", "OPPO", "PJX110", "", 36, "16", mapOf("ro.build.version.oplusrom" to "V16.0.1"))
+        assertEquals("coloros16", VendorRegistry.select(colorOs16).id)
+        assertTrue(
+            ColorOsVendor.classCandidates(SystemComponent.BLUETOOTH_SCAN_SERVICE)
+                .contains("com.android.bluetooth.le_scan.TransitionalScanHelper")
+        )
+        assertTrue(
+            ColorOs16Vendor.classCandidates(SystemComponent.CONNECTIVITY_SERVICE)
+                .contains("android.net.connectivity.com.android.server.ConnectivityService")
+        )
+        assertFalse(
+            AospVendor.classCandidates(SystemComponent.BLUETOOTH_SCAN_SERVICE)
+                .contains("com.android.bluetooth.le_scan.TransitionalScanHelper")
+        )
+        assertEquals(RomFamily.COLOROS, ColorOs16Vendor.family)
+
+        // 同一 ROM 大版本但 API 不同，或同一 API 但 ROM 版本不同，都不能套用私有类名。
+        assertEquals("coloros", VendorRegistry.select(colorOs16.copy(sdkInt = 35)).id)
+        assertEquals(
+            "coloros",
+            VendorRegistry.select(colorOs16.copy(props = mapOf("ro.build.version.oplusrom" to "V15.0.0"))).id
+        )
+    }
+
+    @Test
+    fun `vendor specific system services stay exempt`() {
+        assertTrue(HyperOsVendor.additionalExemptPackages().contains("com.xiaomi.metoknlp"))
+        assertTrue(ColorOsVendor.additionalExemptPackages().contains("com.oplus.locationproxy"))
+        assertTrue(ColorOs16Vendor.additionalExemptPackages().contains("com.oplus.location"))
+        assertFalse(AospVendor.additionalExemptPackages().contains("com.xiaomi.metoknlp"))
     }
 
     @Test
@@ -40,5 +80,14 @@ class VendorRegistryTest {
             assertTrue("$component has no AOSP candidate", AospVendor.classCandidates(component).isNotEmpty())
         }
         assertEquals(AospVendor, VendorRegistry.ALL.last())
+    }
+
+    @Test
+    fun `aosp gms exemption is still removed only on the baseline`() {
+        assertTrue(AospVendor.removedBaseExemptPackages().contains("com.google.android.gms"))
+        for (family in RomFamily.entries - RomFamily.AOSP) {
+            val profile = samples.getValue(family)
+            assertTrue(family.name, VendorRegistry.select(profile).removedBaseExemptPackages().isEmpty())
+        }
     }
 }

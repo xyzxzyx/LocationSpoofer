@@ -32,6 +32,20 @@ object AospVendor : SystemHookVendor {
         SystemComponent.LOCATION_PROVIDER_MANAGER -> listOf(
             "com.android.server.location.provider.LocationProviderManager",
         )
+        SystemComponent.GNSS_STATUS_DISPATCH -> listOf(
+            // API 31~34：卫星状态扇出在独立 Helper 里
+            "com.android.server.location.gnss.GnssStatusListenerHelper",
+            // API 34+ 逐步并入 GnssManagerService；OEM（如 Oplus）的派发也可能挂在这里
+            "com.android.server.location.gnss.GnssManagerService",
+            // API 33+（部分 ROM 为 API 34+）：GnssStatusListenerHelper 被 GnssStatusProvider 取代，
+            // 它持有 GnssListenerMultiplexer 并把 onSvStatusChanged 扇出给所有 IGnssStatusListener
+            // （ColorOS 16 / Android 16 真机验证：GnssStatusListenerHelper 不存在，
+            //   services.jar 里实际类为 GnssStatusProvider + GnssListenerMultiplexer）
+            "com.android.server.location.gnss.GnssStatusProvider",
+            "com.android.server.location.gnss.GnssListenerMultiplexer",
+            // 老版本回退：provider 自带监听扇出
+            "com.android.server.location.gnss.GnssLocationProvider",
+        )
         SystemComponent.WIFI_SERVICE -> listOf(
             "com.android.server.wifi.WifiServiceImpl",
             "com.android.server.WifiService",

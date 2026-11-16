@@ -22,11 +22,14 @@ import android.os.IInterface
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemComponent
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemClassLocator
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry
 import com.vincenthzr.locationspoofer.xposed.utils.*
 import com.vincenthzr.locationspoofer.utils.SpoofedMotion
 import com.vincenthzr.locationspoofer.utils.RouteEngine
 import io.github.libxposed.api.*
 import org.json.JSONObject
+import java.io.File
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.Timer
 import java.util.TimerTask
@@ -64,7 +67,9 @@ private data class ListenerRegistrationInfo(
     val provider: String = android.location.LocationManager.GPS_PROVIDER,
     val registeredTime: Long = System.currentTimeMillis(),
     /** 注册方 UID，-1 表示不知道；投递时据此重新判断它还是不是目标 */
-    val uid: Int = -1
+    val uid: Int = -1,
+    /** 注册方 PID，-1 表示不知道；用于 cgroup 冻结检测（冻结目标降频保活） */
+    val pid: Int = -1
 )
 
 private val activeListenerBinders = ConcurrentHashMap<IBinder, ListenerRegistrationInfo>()
@@ -74,7 +79,9 @@ private data class GnssStatusRegistrationInfo(
     val listener: Any,
     val packageName: String,
     val registeredTime: Long = System.currentTimeMillis(),
-    val uid: Int = -1
+    val uid: Int = -1,
+    /** 注册方 PID，用于 cgroup 冻结检测（冻结目标降频保活） */
+    val pid: Int = -1
 )
 private val activeGnssStatusBinders = ConcurrentHashMap<IBinder, GnssStatusRegistrationInfo>()
 
@@ -83,7 +90,9 @@ private data class GnssNmeaRegistrationInfo(
     val listener: Any,
     val packageName: String,
     val registeredTime: Long = System.currentTimeMillis(),
-    val uid: Int = -1
+    val uid: Int = -1,
+    /** 注册方 PID，用于 cgroup 冻结检测（冻结目标降频保活） */
+    val pid: Int = -1
 )
 private val activeGnssNmeaBinders = ConcurrentHashMap<IBinder, GnssNmeaRegistrationInfo>()
 
@@ -185,6 +194,69 @@ private fun isStillTarget(packageName: String, uid: Int, config: JSONObject): Bo
 /** 包名可用于按 App 选坐标系时返回它，占位包名返回 null */
 private fun recipientPackage(packageName: String?): String? = packageName?.takeUnless { it in PLACEHOLDER_PACKAGES }
 
+/**
+ * 从注册参数里尽力解析调用方进程 PID（CallerIdentity / IBinder.getPid），拿不到返回 -1。
+ * 用于冻结检测：冻结目标降频投递保活（见 [isProcessFrozen]）。
+ */
+private fun extractCallerPid(args: List<Any?>): Int {
+    for (arg in args) {
+        if (arg == null) continue
+        val pid = runCatching { XposedHelpers.callMethod(arg, "getPid") as? Int }.getOrNull()
+        if (pid != null && pid > 0) return pid
+        val fieldPid = runCatching { XposedHelpers.getIntField(arg, "pid") }.getOrNull()
+        if (fieldPid != null && fieldPid > 0) return fieldPid
+    }
+    return -1
+}
+
+// 冻结检测结果缓存：避免每帧读 /proc，目标 10 秒内复用上次结果
+private data class FrozenState(val frozen: Boolean, val checkedAt: Long)
+
+// 冻结目标降频放行记录：key = uid，value = 上次放行的秒；每 2 秒放行一帧
+private val frozenGate = ConcurrentHashMap<Int, Long>()
+
+/** 冻结目标的降频门：每 2 秒放行一帧 Location（保活节奏） */
+private fun shouldDeliverFrozen(uid: Int, nowWall: Long): Boolean {
+    val sec = nowWall / 1000L
+    val last = frozenGate[uid] ?: Long.MIN_VALUE
+    if (sec - last >= 2L) {
+        frozenGate[uid] = sec
+        return true
+    }
+    return false
+}
+
+// key: pid; 冻结判定走 cgroup v2 的 cgroup.freeze 文件，读不到（低版本/无权限）一律视为未冻结
+private val frozenCache = ConcurrentHashMap<Int, FrozenState>()
+
+/**
+ * 目标进程是否被系统冻结（ColorOS/MIUI 等的后台冻结器）。
+ * 冻结时 App 的 binder 缓冲仍在但不消费，持续全速投递会积压帧、解冻时回放旧位置；
+ * 心跳据此对冻结目标降频（Location 每 2 秒一帧、GNSS/NMEA 暂停）——缓冲里始终只有
+ * 最新一两帧，解冻瞬间 App 收到的就是当前路线位置，无瞬移、无长时间空窗。
+ */
+private fun isProcessFrozen(pid: Int): Boolean {
+    if (pid <= 0) return false
+    val now = System.currentTimeMillis()
+    frozenCache[pid]?.let { cached ->
+        if (now - cached.checkedAt < 10_000L) return cached.frozen
+    }
+    val frozen = runCatching {
+        val cmd = File("/proc/$pid/cmdline").readText().trim('\u0000', ' ', '\n')
+        if (cmd.isEmpty()) return@runCatching false
+        // cgroup v2: /sys/fs/cgroup/uid_<uid>/pid_<pid>/cgroup.freeze  == 1 表示冻结
+        // 先找该 pid 的 cgroup 路径
+        val cgroup = File("/proc/$pid/cgroup").readText()
+        val path = cgroup.lineSequence().firstOrNull { it.startsWith("0::") }?.substringAfter("0::")
+        if (path == null) return@runCatching false
+        val freezeFile = File("/sys/fs/cgroup$path/cgroup.freeze")
+        if (!freezeFile.exists()) return@runCatching false
+        freezeFile.readText().trim() == "1"
+    }.getOrDefault(false)
+    frozenCache[pid] = FrozenState(frozen, now)
+    return frozen
+}
+
 /** 每个 provider 最近一次真实（不是心跳注入的）定位，非目标 App 读"最后已知位置"时用它代替被注入的伪造定位 */
 private val lastRealFixes = ConcurrentHashMap<String, Any>()
 
@@ -227,7 +299,7 @@ private fun LocationHooker.ensureCallbackHooked(callback: Any, vararg deliveryMe
                             val fakeArgs = LocationCopies.fakeArgs(
                                 innerChain.args,
                                 motion,
-                                RouteEngine.realisticAltitude(config),
+                                RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
                                 getJitteredAccuracy()
                             )
                             logLoc("[SysLoc] Rewrote location in callback $methodName for $pkg (lat=${motion.lat}, lng=${motion.lng})")
@@ -303,7 +375,7 @@ private fun LocationHooker.injectGnssFixIntoSystem(classLoader: ClassLoader) {
         classLoader,
         LocationManager.GPS_PROVIDER,
         motion,
-        RouteEngine.realisticAltitude(config),
+        RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
         getJitteredAccuracy()
     ) ?: return
     // 打上标记：系统会把它投递给所有订阅 GPS 的 App、存成"最后已知位置"，非目标 App 和缓存据此把它过滤掉
@@ -359,8 +431,21 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                 if (!config.optBoolean("active", false)) return
 
                 val motion = getCurrentSpoofedMotion("WGS-84") ?: return
-                val altitude = RouteEngine.realisticAltitude(config)
+                val altitude = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
                 val accuracy = getJitteredAccuracy()
+
+                // 冻结目标会把心跳单线程整体卡死：目标 App 被系统冻结后其 binder 缓冲不再消费，
+                // oneway 投递虽然不阻塞，但反射调用走的是代理的 transact，在冻结/缓冲满时可能长时间挂起；
+                // 真机复现（2026-11-16 21:55 窗口）：运动校园切后台后 54.7 秒内所有目标的位置投递全部停摆，
+                // 直到用户切回前台、App 解冻重新注册监听器才恢复。这里把每个目标的投递交给独立的
+                // 心跳线程池并限制单次投递时长，任何一个目标卡住都不再拖垮其他目标的刷新。
+                val deliverPool = heartbeatDeliveryPool()
+                var pending = 0
+                val deliveryDone = java.util.concurrent.CountDownLatch(1)
+                // 帧构造时刻：投递任务在池里排队/被冻结目标拖住时，超龄帧直接丢弃，
+                // 避免解冻后 App 收到带着旧时间戳的"回放帧"造成位置瞬移
+                val frameBuiltAt = android.os.SystemClock.elapsedRealtime()
+                val nowWall = System.currentTimeMillis()
 
                 // 1. 推送定位坐标给目标应用 ILocationListener
                 if (activeListenerBinders.isNotEmpty()) {
@@ -371,6 +456,9 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                         }
                         // 不再是目标（被移出名单、切换了模式）就不推，但保留记录，切回来时继续
                         if (!isStillTarget(info.packageName, info.uid, config)) continue
+                        // 冻结保活：被冻结的目标降频到每 2 秒一帧——binder 缓冲里始终只有最新一两帧，
+                        // 解冻瞬间 App 收到的就是当前路线位置（既不断流也不积压回放）
+                        if (isProcessFrozen(info.pid) && !shouldDeliverFrozen(info.uid, nowWall)) continue
                         val appMotion = getCurrentSpoofedMotion("WGS-84", recipientPackage(info.packageName)) ?: motion
                         val fakeLoc = SystemHookUtils.buildFakeLocation(
                             classLoader,
@@ -381,9 +469,16 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                         )
                         if (fakeLoc != null) {
                             val listener = info.listener
-                            try {
-                                dispatchFakeLocationToListener(listener, fakeLoc)
-                            } catch (e: Throwable) {
+                            pending++
+                            deliverPool.execute {
+                                try {
+                                    if (android.os.SystemClock.elapsedRealtime() - frameBuiltAt <= 2_000L) {
+                                        dispatchFakeLocationToListener(listener, fakeLoc)
+                                    }
+                                } catch (_: Throwable) {
+                                } finally {
+                                    deliveryDone.countDown()
+                                }
                                 if (!binder.isBinderAlive) {
                                     activeListenerBinders.remove(binder)
                                 }
@@ -408,10 +503,19 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                             continue
                         }
                         if (!isStillTarget(info.packageName, info.uid, config)) continue
+                        // 冻结目标暂停卫星流：解冻后下一次心跳立即恢复，App 无感
+                        if (isProcessFrozen(info.pid)) continue
                         val callback = info.listener
-                        try {
-                            dispatchGnssStatus(callback, gnssStatus, classLoader)
-                        } catch (e: Throwable) {
+                        pending++
+                        deliverPool.execute {
+                            try {
+                                if (android.os.SystemClock.elapsedRealtime() - frameBuiltAt <= 2_000L) {
+                                    dispatchGnssStatus(callback, gnssStatus, classLoader)
+                                }
+                            } catch (_: Throwable) {
+                            } finally {
+                                deliveryDone.countDown()
+                            }
                             if (!binder.isBinderAlive) {
                                 activeGnssStatusBinders.remove(binder)
                             }
@@ -429,21 +533,69 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                             continue
                         }
                         if (!isStillTarget(info.packageName, info.uid, config)) continue
+                        // 冻结目标暂停 NMEA 流：同上，解冻即恢复
+                        if (isProcessFrozen(info.pid)) continue
                         val callback = info.listener
-                        try {
-                            for (line in nmeas) {
-                                dispatchNmea(callback, nowMs, line)
+                        pending++
+                        deliverPool.execute {
+                            try {
+                                if (android.os.SystemClock.elapsedRealtime() - frameBuiltAt <= 2_000L) {
+                                    for (line in nmeas) {
+                                        dispatchNmea(callback, nowMs, line)
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            } finally {
+                                deliveryDone.countDown()
                             }
-                        } catch (e: Throwable) {
                             if (!binder.isBinderAlive) {
                                 activeGnssNmeaBinders.remove(binder)
                             }
                         }
                     }
                 }
+
+                // 本轮投递的总等待上限：正常情况几毫秒就完成；某个目标被冻结卡住时最多等 150ms
+                // 就放行下一 tick，卡住的投递留在池里自生自灭，不再拖慢全局节奏。
+                if (pending > 0) {
+                    deliveryDone.await_(pending, 150)
+                }
             } catch (_: Throwable) {}
         }
-    }, 1000L, 1000L)
+    // 400ms（2.5Hz）：位置标记每秒刷新 2~3 次，配合 LocationJitter 的高频不规律分量呈现
+    // "小范围、不规律、频次多"的真实 GPS 抖动感；相邻投递坐标差 ≈ 路线推进 1.2m ± 漂移 0.5m，
+    // App 算出的瞬时速度 1.6~4.4 m/s，在合理跑步区间内不会触发校验标红。
+    }, 400L, 400L)
+}
+
+/** 心跳投递线程池：每个目标的 binder 调用独立执行，冻结目标不再阻塞其他目标的投递 */
+@Volatile
+private var deliveryPoolRef: java.util.concurrent.ThreadPoolExecutor? = null
+private val deliveryPoolLock = Any()
+
+private fun heartbeatDeliveryPool(): java.util.concurrent.ThreadPoolExecutor {
+    deliveryPoolRef?.let { return it }
+    synchronized(deliveryPoolLock) {
+        deliveryPoolRef?.let { return it }
+        val pool = java.util.concurrent.ThreadPoolExecutor(
+            2, 6, 30L, java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.LinkedBlockingQueue(64),
+            { r -> Thread(r, "LocationSpoofer-SysDeliver").apply { isDaemon = true } },
+            // 队列满（目标大面积冻结）时丢弃最旧的任务：宁可少发几帧，也不能让队列无限积压
+            java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+        )
+        deliveryPoolRef = pool
+        return pool
+    }
+}
+
+/** 语义化封装：等待 pending 个投递完成，超过 timeoutMs 只放行不取消（卡住的任务最终会自己结束或被丢弃） */
+private fun java.util.concurrent.CountDownLatch.await_(pendingCount: Int, timeoutMs: Long) {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    var remaining = pendingCount
+    while (remaining > 0 && System.currentTimeMillis() < deadline) {
+        remaining = if (await(50, java.util.concurrent.TimeUnit.MILLISECONDS)) 0 else remaining - 1
+    }
 }
 
 /** 向 IGnssStatusListener 代理对象主动反射调用 onSvStatusChanged，支持 Android 11+ (GnssStatus) 与 Android 7~10 */
@@ -558,23 +710,10 @@ private fun LocationHooker.buildMockNmeaSentences(
     val gga = "GPGGA,$timeUtc,$latStr,$latHem,$lngStr,$lngHem,1,$satCount,0.8,$altStr,M,0.0,M,,"
     sentences.add("$$gga*${calculateNmeaChecksum(gga)}")
 
-    // $GPGSA
-    val gsa = "GPGSA,A,3,01,02,03,04,05,06,07,08,09,10,,,1.2,0.8,0.9"
-    sentences.add("$$gsa*${calculateNmeaChecksum(gsa)}")
-
-    // $GPGSV (GPS 10颗)
-    val gsv1 = "GPGSV,3,1,10,01,65,045,41,02,55,120,38,03,45,210,36,04,38,090,39"
-    sentences.add("$$gsv1*${calculateNmeaChecksum(gsv1)}")
-    val gsv2 = "GPGSV,3,2,10,05,32,315,35,06,28,180,37,07,22,270,33,08,18,045,34"
-    sentences.add("$$gsv2*${calculateNmeaChecksum(gsv2)}")
-    val gsv3 = "GPGSV,3,3,10,09,15,135,32,10,12,300,31"
-    sentences.add("$$gsv3*${calculateNmeaChecksum(gsv3)}")
-
-    // $BDGSV (北斗 6颗)
-    val bdgsv1 = "BDGSV,2,1,06,201,70,060,42,202,60,150,40,203,52,240,39,204,45,320,38"
-    sentences.add("$$bdgsv1*${calculateNmeaChecksum(bdgsv1)}")
-    val bdgsv2 = "BDGSV,2,2,06,205,35,110,36,206,25,200,35"
-    sentences.add("$$bdgsv2*${calculateNmeaChecksum(bdgsv2)}")
+    // $GPGSA / $GPGSV / $BDGSV / $GLGSV / $GAGSV：
+    // 与 GGA 的 satellite_count 同源（此前 GSA 固定列 12 颗、GSV 固定 10+6，口径互相矛盾）
+    sentences.add(NmeaRewrite.gsaSentence(satCount))
+    sentences.addAll(NmeaRewrite.gsvSentences(satCount, now / 1000L))
 
     return sentences
 }
@@ -674,7 +813,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                 classLoader,
                 provider,
                 motion,
-                RouteEngine.realisticAltitude(config),
+                RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
                 getJitteredAccuracy()
             )
 
@@ -723,7 +862,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                         listener = listener,
                                         packageName = pkgName,
                                         provider = provider,
-                                        uid = overrideUid ?: android.os.Binder.getCallingUid()
+                                        uid = overrideUid ?: android.os.Binder.getCallingUid(),
+                                        pid = extractCallerPid(chain.args)
                                     )
                                     try {
                                         ModuleBinderDeaths.watch(binder) {
@@ -746,7 +886,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                         classLoader,
                                         provider,
                                         motion,
-                                        RouteEngine.realisticAltitude(config),
+                                        RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
                                         getJitteredAccuracy()
                                     )
                                     if (fakeLoc != null) {
@@ -860,7 +1000,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                     classLoader,
                                     provider,
                                     motion,
-                                    RouteEngine.realisticAltitude(config),
+                                    RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
                                     getJitteredAccuracy()
                                 )
                                 if (fakeLoc != null) {
@@ -944,7 +1084,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                     activeGnssStatusBinders[binder] = GnssStatusRegistrationInfo(
                                         listener = callback,
                                         packageName = pkgName,
-                                        uid = overrideUid ?: android.os.Binder.getCallingUid()
+                                        uid = overrideUid ?: android.os.Binder.getCallingUid(),
+                                        pid = extractCallerPid(chain.args)
                                     )
                                     try {
                                         ModuleBinderDeaths.watch(binder) {
@@ -1022,7 +1163,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                     activeGnssNmeaBinders[binder] = GnssNmeaRegistrationInfo(
                                         listener = callback,
                                         packageName = pkgName,
-                                        uid = overrideUid ?: android.os.Binder.getCallingUid()
+                                        uid = overrideUid ?: android.os.Binder.getCallingUid(),
+                                        pid = extractCallerPid(chain.args)
                                     )
                                     try {
                                         ModuleBinderDeaths.watch(binder) {
@@ -1033,7 +1175,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
 
                                     val motion = getCurrentSpoofedMotion("WGS-84", explicitPkg)
                                     if (motion != null) {
-                                        val sentences = buildMockNmeaSentences(motion, RouteEngine.realisticAltitude(config), getJitteredAccuracy(), config)
+                                        val sentences = buildMockNmeaSentences(motion, RouteEngine.realisticAltitude(config, effectiveSessionNow(config)), getJitteredAccuracy(), config)
                                         val nowMs = System.currentTimeMillis()
                                         for (line in sentences) {
                                             dispatchNmea(callback, nowMs, line)
@@ -1135,7 +1277,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                 classLoader,
                                 provider,
                                 motion,
-                                RouteEngine.realisticAltitude(config),
+                                RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
                                 getJitteredAccuracy()
                             )
                             if (fakeLoc != null) {
@@ -1191,7 +1333,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                         classLoader,
                                         provider,
                                         motion,
-                                        RouteEngine.realisticAltitude(config),
+                                        RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
                                         getJitteredAccuracy()
                                     )
                                     if (fakeLoc != null) {
@@ -1254,7 +1396,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                         listener = listener,
                                         packageName = pkgName ?: "target",
                                         provider = providerName,
-                                        uid = overrideUid ?: android.os.Binder.getCallingUid()
+                                        uid = overrideUid ?: android.os.Binder.getCallingUid(),
+                                        pid = extractCallerPid(chain.args)
                                     )
                                     try { ModuleBinderDeaths.watch(binder) { activeListenerBinders.remove(binder) } } catch (_: Throwable) {}
                                 }
@@ -1268,7 +1411,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                         classLoader,
                                         providerName,
                                         motion,
-                                        RouteEngine.realisticAltitude(config),
+                                        RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
                                         getJitteredAccuracy()
                                     )
                                     if (fakeLoc != null) {
@@ -1372,7 +1515,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                         if (isTarget) {
                             val motion = getCurrentSpoofedMotion("WGS-84", pkg)
                             if (motion != null) {
-                                val fakeArgs = LocationCopies.fakeArgs(chain.args, motion, RouteEngine.realisticAltitude(config), getJitteredAccuracy())
+                                val fakeArgs = LocationCopies.fakeArgs(chain.args, motion, RouteEngine.realisticAltitude(config, effectiveSessionNow(config)), getJitteredAccuracy())
                                 logLoc("[SysLoc] Registration.acceptLocationChange delivered a fake copy to $pkg (lat=${motion.lat}, lng=${motion.lng})")
                                 return@hookAllMethods chain.proceed(fakeArgs)
                             }
@@ -1429,7 +1572,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                         if (isTarget) {
                             val motion = getCurrentSpoofedMotion("WGS-84", recipientPackage(targetPkg))
                             if (motion != null) {
-                                val fakeArgs = LocationCopies.fakeArgs(chain.args, motion, RouteEngine.realisticAltitude(config), getJitteredAccuracy())
+                                val fakeArgs = LocationCopies.fakeArgs(chain.args, motion, RouteEngine.realisticAltitude(config, effectiveSessionNow(config)), getJitteredAccuracy())
                                 logLoc("[SysLoc] ${tClazz.simpleName}.deliverOnLocationChanged delivered a fake copy to $targetPkg (lat=${motion.lat}, lng=${motion.lng})")
                                 return@hookAllMethods chain.proceed(fakeArgs)
                             }
@@ -1573,7 +1716,7 @@ private fun LocationHooker.rewritePendingIntentLocations(thisObject: Any?, args:
         if (isTarget) {
             val motion = getCurrentSpoofedMotion("WGS-84", recipientPackage(pkg))
             if (motion != null) {
-                val altitude = RouteEngine.realisticAltitude(config)
+                val altitude = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
                 val accuracy = getJitteredAccuracy()
                 for (arg in args) {
                     if (arg is android.content.Intent) {
@@ -1675,3 +1818,100 @@ private fun LocationHooker.suppressCallbackMethods(callback: Any, packageName: S
         } catch (_: Throwable) {}
     }
 }
+
+// =========================================================================
+// 7. 系统级 GNSS 卫星派发重写（GnssStatusListenerHelper / GnssManagerService 的
+//    onSvStatusChanged 扇出点）：进程级 Hook 只覆盖 scope 内 App；系统内所有
+//    其他监听者 —— Oplus 卫星面板（AtomGnssStatusInfo）等 uid=1000 内部组件、
+//    未勾选 App —— 的星历都从这条系统派发链出去。在这里整批重写数组，才能
+//    补齐"系统面板 / 未勾选应用仍看到真实卫星"的缺口（与步频系统级兜底同因）。
+// =========================================================================
+private val gnssSvRewriteLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+
+internal fun LocationHooker.hookGnssSvStatusDispatch(classLoader: ClassLoader) {
+    // 走统一查找器：候选类可能在非默认 ClassLoader 里，且查找结果要进 HookStatus
+    // （此前直连 findClassIfExists 导致 status 页 GNSS_STATUS_DISPATCH 永远 searched=false）
+    val dispatchClazz = SystemClassLocator.locate(
+        SystemComponent.GNSS_STATUS_DISPATCH,
+        classLoader,
+        serviceNames = listOf("location", "gnss"),
+        deepScan = true
+    )
+    val candidates = dispatchClazz?.let { listOf(it.name) }
+        ?: VendorRegistry.classCandidates(SystemComponent.GNSS_STATUS_DISPATCH)
+    var hookedMethods = 0
+    for (name in candidates) {
+        val clazz = XposedHelpers.findClassIfExists(name, classLoader) ?: continue
+        for (m in clazz.declaredMethods) {
+            if (m.name != "onSvStatusChanged") continue
+            if (Modifier.isAbstract(m.modifiers) || m.isSynthetic) continue
+            try {
+                XposedHelpers.hookAllMethods(clazz, "onSvStatusChanged") { chain, _ ->
+                    val config = readConfig()
+                    if (config == null || !config.optBoolean("active", false)) {
+                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                    }
+                    try {
+                        val satCount = config.optInt("satellite_count", 20)
+                        val enableJitter = config.optBoolean("enable_jitter", true)
+                        val sv = GnssFastMockEngine.buildLegacySvArrays(satCount, enableJitter)
+                        val outArgs = chain.args.toTypedArray()
+                        var floatIdx = 0
+                        var intIdx = 0
+                        var firstIntIdx = -1
+                        val floatArrays = arrayOf(
+                            sv.cn0DbHz, sv.elevations, sv.azimuths,
+                            sv.carrierFrequencies, sv.basebandCn0DbHz
+                        )
+                        for (i in outArgs.indices) {
+                            when (outArgs[i]) {
+                                is IntArray -> {
+                                    // 第一个 int[] 是 svidWithFlags；若有第二个 int[]
+                                    //（星座类型列表），从打包值派生
+                                    if (intIdx == 0) {
+                                        outArgs[i] = sv.svidWithFlags
+                                        firstIntIdx = i
+                                    } else outArgs[i] = deriveConstellationTypes(sv.svidWithFlags)
+                                    intIdx++
+                                }
+                                is FloatArray -> {
+                                    if (floatIdx < floatArrays.size) outArgs[i] = floatArrays[floatIdx]
+                                    floatIdx++
+                                }
+                            }
+                        }
+                        // legacy 七参派发形态：裸 int svCount 紧挨数组参数——同步为伪造
+                        // 计数，否则监听者拿到"真实计数 + 伪造数组"的错位组合
+                        if (firstIntIdx > 0 && outArgs[firstIntIdx - 1] is Int) {
+                            outArgs[firstIntIdx - 1] = sv.count
+                        }
+                        if (!gnssSvRewriteLogged.getAndSet(true)) {
+                            logLoc("[SysLoc] SvStatus dispatch rewrite active: ${clazz.simpleName}.${m.name} (${m.parameterCount} params, count=$satCount)")
+                        }
+                        return@hookAllMethods chain.proceed(outArgs)
+                    } catch (t: Throwable) {
+                        logLoc("[SysLoc] SvStatus rewrite failed: $t")
+                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                    }
+                }
+                hookedMethods++
+                logLoc("[SysLoc] GnssSvStatus dispatch hooked: ${clazz.name}.${m.name} (${m.parameterCount} params)")
+            } catch (t: Throwable) {
+                logLoc("[SysLoc] hook onSvStatusChanged on $name failed: $t")
+            }
+        }
+    }
+    if (hookedMethods > 0) {
+        logLoc("[SysLoc] hookGnssSvStatusDispatch done: hookedMethods=$hookedMethods")
+    } else {
+        logLoc("[SysLoc] hookGnssSvStatusDispatch: no onSvStatusChanged found in ${candidates.joinToString()}")
+    }
+}
+
+/** 从打包的 svidWithFlags 派生星座类型数组（API 30+: constellation 在 bits[11:8]） */
+private fun deriveConstellationTypes(svidWithFlags: IntArray): IntArray =
+    if (android.os.Build.VERSION.SDK_INT >= 30) {
+        IntArray(svidWithFlags.size) { i -> (svidWithFlags[i] shr 12) and 0xF }
+    } else {
+        IntArray(svidWithFlags.size) { i -> (svidWithFlags[i] shr 8) and 0xF }
+    }

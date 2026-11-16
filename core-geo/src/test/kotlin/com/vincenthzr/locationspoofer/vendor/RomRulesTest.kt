@@ -36,6 +36,44 @@ class RomRulesTest {
     }
 
     @Test
+    fun `coloros 16 version gate requires the family api and rom major`() {
+        val colorOs16 = VendorProfile("OPPO", "OPPO", "PJX110", "", 36, "16", mapOf("ro.build.version.oplusrom" to "V16.0.1"))
+        assertEquals(true, RomRules.isColorOs16(colorOs16))
+        assertEquals(false, RomRules.isColorOs16(colorOs16.copy(sdkInt = 35)))
+        assertEquals(
+            false,
+            RomRules.isColorOs16(
+                colorOs16.copy(
+                    manufacturer = "samsung",
+                    brand = "samsung",
+                    props = mapOf("ro.build.version.oneui" to "60100"),
+                )
+            )
+        )
+        assertEquals(false, RomRules.isColorOs16(colorOs16.copy(props = mapOf("ro.build.version.oplusrom" to "V15.0.0"))))
+        assertEquals(true, RomRules.isColorOs16(colorOs16.copy(props = mapOf("ro.build.version.opporom" to "V16.0.0"))))
+    }
+
+    @Test
+    fun `vendor schemes map to every rom family`() {
+        for (family in RomFamily.entries) {
+            val expected = if (family == RomFamily.AOSP) VendorScheme.AOSP else VendorScheme.fromId(
+                when (family) {
+                    RomFamily.HYPEROS_MIUI -> "hyperos"
+                    RomFamily.COLOROS -> "coloros"
+                    RomFamily.ONEUI -> "oneui"
+                    RomFamily.ORIGINOS_FUNTOUCH -> "originos"
+                    RomFamily.MAGICOS_EMUI -> "magicos"
+                    RomFamily.FLYME -> "flyme"
+                    RomFamily.AOSP -> "aosp"
+                }
+            )
+            assertEquals(family.name, expected, VendorScheme.forFamily(family))
+        }
+        assertEquals(VendorScheme.AUTO, VendorScheme.fromId("removed-scheme"))
+    }
+
+    @Test
     fun `builds a readable system label`() {
         assertEquals("HyperOS 4.0 · Android 17", profile("Xiaomi", release = "17", prop = "ro.mi.os.version.name" to "OS4.0").systemLabel)
         assertEquals("MIUI V140 · Android 13", profile("Xiaomi", release = "13", prop = "ro.miui.ui.version.name" to "V140").systemLabel)

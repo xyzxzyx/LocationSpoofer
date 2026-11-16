@@ -31,6 +31,28 @@ class RootManager {
             executeCommand(cmds) != "ERROR"
         }
 
+    /**
+     * 对系统级 Hook 的目标 App 施加后台保活豁免：开始模拟时调用，让目标（如运动校园）切后台后
+     * 不被 ColorOS/MIUI 的冻结器杀掉或冻结——目标被冻结时其 binder 缓冲不消费，定位投递只能靠
+     * Hook 侧降频保活（SystemLocationServiceHooker 的 cgroup 冻结检测），App 自身的传感器/网络
+     * 采样也全停。这份豁免是"能保活则保活"的第一道防线，冻结降频是第二道。
+     */
+    suspend fun applyTargetKeepAliveExemptions(packages: List<String>): Boolean =
+        withContext(Dispatchers.IO) {
+            if (packages.isEmpty()) return@withContext true
+            val cmds = packages.joinToString("\n") { pkg ->
+                """
+                    dumpsys deviceidle whitelist +$pkg 2>/dev/null || true
+                    cmd appops set $pkg RUN_IN_BACKGROUND allow 2>/dev/null || true
+                    cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
+                    cmd appops set $pkg WAKE_LOCK allow 2>/dev/null || true
+                    am set-standby-bucket $pkg active 2>/dev/null || true
+                    cmd power set-fixed-device-mode 2>/dev/null || true
+                """.trimIndent()
+            }
+            executeCommand(cmds) != "ERROR"
+        }
+
     /** Read-only diagnostics: no SELinux patches, probe files, or root scripts are needed. */
     suspend fun testRootSetup(): RootSetupTestResult =
         withContext(Dispatchers.IO) {

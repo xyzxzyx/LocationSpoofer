@@ -90,6 +90,11 @@ internal fun LocationHooker.hookWifiState(
                     false
                 )
             ) return@hookMethod chain.proceed(chain.args.toTypedArray())
+            // 只属于 Wi-Fi 伪造行为：mock_wifi=false 时透传真实网络列表，
+            // 否则目标 App 眼里"无任何已配置网络"会直接判无网
+            if (!config.optBoolean("mock_wifi", true)) {
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
+            }
             return@hookMethod java.util.ArrayList<Any>()
         }
     } catch (e: Throwable) {
@@ -107,6 +112,11 @@ internal fun LocationHooker.hookWifiState(
                     false
                 )
             ) return@hookMethod chain.proceed(chain.args.toTypedArray())
+            // mock_wifi=false 时透传真实 DHCP（真实网关/DNS 被换成 192.168.1.x 会让按网关
+            // 寻址的 SDK 请求全部失败）
+            if (!config.optBoolean("mock_wifi", true)) {
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
+            }
             try {
                 val dhcpClass =
                     XposedHelpers.findClass("android.net.DhcpInfo", classLoader)
@@ -149,6 +159,10 @@ internal fun LocationHooker.hookWifiState(
                     false
                 )
             ) return@hookMethod chain.proceed(chain.args.toTypedArray())
+            // mock_wifi=false 时透传真实 extra info；返回 null 会让按 SSID 判网的 SDK 误判断网
+            if (!config.optBoolean("mock_wifi", true)) {
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
+            }
             val mockWifi = config.optBoolean("mock_wifi", true)
             val wifiObj = if (mockWifi) config.optJSONObject("wifi_json") else null
             val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
@@ -366,27 +380,9 @@ internal fun LocationHooker.hookWifiState(
                         XposedBridge.log("[LocationSpoofer] WifiScanner 伪造失败: $e")
                     }
                 } else {
-                    try {
-                        val scanDataClass = XposedHelpers.findClass(
-                            "android.net.wifi.WifiScanner\$ScanData",
-                            classLoader
-                        )
-                        val scanResultClass = XposedHelpers.findClass(
-                            "android.net.wifi.ScanResult",
-                            classLoader
-                        )
-                        val emptyScanData = XposedHelpers.newInstance(
-                            scanDataClass,
-                            0,
-                            0,
-                            ReflectArray.newInstance(scanResultClass, 0)
-                        )
-                        val fakeScanDataArray =
-                            ReflectArray.newInstance(scanDataClass, 1)
-                        ReflectArray.set(fakeScanDataArray, 0, emptyScanData)
-                        XposedHelpers.callMethod(listener, "onResults", fakeScanDataArray)
-                    } catch (e: Throwable) { /* 忽略 */
-                    }
+                    // mock_wifi=false：透传真实扫描结果，不注入空结果
+                    // （空结果会让按周边 Wi-Fi 列表判网的 SDK / 校园网认证逻辑误判无网）
+                    return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 }
                 return@hookAllMethods null
             }

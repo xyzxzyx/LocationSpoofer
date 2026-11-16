@@ -1,5 +1,6 @@
 package com.vincenthzr.locationspoofer.ui.screen.settings
 
+import android.annotation.SuppressLint
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import com.vincenthzr.locationspoofer.ui.theme.isAppInDarkTheme
@@ -135,6 +136,8 @@ fun HookStatusScreen(
     }
 }
 
+// 报告时间戳只在整卡重组时格式化一次，无需跟随语言切换刷新
+@SuppressLint("NonObservableLocale")
 @Composable
 private fun ProcessCard(process: String, report: HookStatusReport?, bootTime: Long) {
     MiuixCard(

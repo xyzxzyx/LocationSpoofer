@@ -43,6 +43,8 @@ fun SavedRoutesDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    // 带动态参数的格式串：hoist 模板后在回调里 .format(...)（lint: LocalContextGetResourceValueCall）
+    val loadedRouteTemplate = stringResource(R.string.loaded_route)
     val density = LocalDensity.current
 
     Dialog(
@@ -179,7 +181,7 @@ fun SavedRoutesDialog(
                                     onDismiss()
                                     Toast.makeText(
                                         context,
-                                        context.getString(R.string.loaded_route, route.name),
+                                        loadedRouteTemplate.format(route.name),
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 },

@@ -48,6 +48,12 @@ internal fun LocationHooker.hookWifiConnectionInfo(
                             false
                         )
                     ) return@hookMethod chain.proceed(chain.args.toTypedArray())
+                    // mock_wifi=false 时透传真实 WifiInfo 字段：
+                    // 返回 02:00:00:00:00:00 / <unknown ssid> / -127 会让按 Wi-Fi 状态判网的
+                    // App 直接显示"无法连接网络"（真机复现）
+                    if (!config.optBoolean("mock_wifi", true)) {
+                        return@hookMethod chain.proceed(chain.args.toTypedArray())
+                    }
                     val mockWifi = config.optBoolean("mock_wifi", true)
                     val wifiObj = if (mockWifi) config.optJSONObject("wifi_json") else null
                     val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
@@ -101,6 +107,11 @@ internal fun LocationHooker.hookWifiConnectionInfo(
                     false
                 )
             ) return@hookMethod chain.proceed(chain.args.toTypedArray())
+            // mock_wifi=false 时透传真实状态（getSupplicantState 强制 DISCONNECTED
+            // 会让 App 认为已断开 Wi-Fi）
+            if (!config.optBoolean("mock_wifi", true)) {
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
+            }
             val mockWifi = config.optBoolean("mock_wifi", true)
             val wifiObj = if (mockWifi) config.optJSONObject("wifi_json") else null
             val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
@@ -129,6 +140,11 @@ internal fun LocationHooker.hookWifiConnectionInfo(
                     false
                 )
             ) return@hookMethod chain.proceed(chain.args.toTypedArray())
+            // mock_wifi=false 时透传真实 WifiInfo：就地清零 BSSID/MAC/networkId/RSSI
+            // 会让目标 App 的 Wi-Fi 可用性判断失败（真机复现：运动校园提示无法连接网络）
+            if (!config.optBoolean("mock_wifi", true)) {
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
+            }
             val mockWifi = config.optBoolean("mock_wifi", true)
             val wifiObj = if (mockWifi) config.optJSONObject("wifi_json") else null
             val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false

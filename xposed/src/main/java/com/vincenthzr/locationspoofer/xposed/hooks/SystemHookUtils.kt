@@ -21,8 +21,11 @@ import com.vincenthzr.locationspoofer.APP_PACKAGE_NAME
 object SystemHookUtils {
 
     /**
-     * 跨机型通用的基础豁免包名：本项目自身、系统核心进程、GMS、Qualcomm 定位 HAL 服务等——
-     * 在任何 Android 设备上都存在、都不该被模拟的包。
+     * 跨机型通用的基础豁免包名：本项目自身、系统核心进程、GMS、Qualcomm 定位 HAL 服务等。
+     *
+     * 厂商自有的定位融合组件由对应 `vendor/profiles/XxxVendor` 通过
+     * [com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemHookVendor.additionalExemptPackages]
+     * 声明，不再把所有机型的专属包名堆在这份通用名单里。
      */
     private val BASE_EXEMPT_PACKAGES = setOf(
         APP_PACKAGE_NAME,
@@ -41,12 +44,12 @@ object SystemHookUtils {
 
     /**
      * 系统豁免包名：绝对不进行模拟，保证系统基础运行与自身数据采集不受污染。
-     * = 通用基线 [BASE_EXEMPT_PACKAGES] 减去当前机型取消豁免的包名
-     * （[com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry.removedBaseExemptPackages]）。
+     * = 通用基线 [BASE_EXEMPT_PACKAGES] ∪ 当前厂商追加豁免 − 当前机型取消豁免。
      * 首次访问时求值并缓存，之后每次调用零额外开销。
      */
     val EXEMPT_PACKAGES: Set<String> by lazy {
-        BASE_EXEMPT_PACKAGES - com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry.removedBaseExemptPackages
+        val vendor = com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry
+        (BASE_EXEMPT_PACKAGES + vendor.additionalExemptPackages) - vendor.removedBaseExemptPackages
     }
 
     /** 缓存的 system_server 系统级 Context，见类注释里 `@SuppressLint("StaticFieldLeak")` 的说明。 */
@@ -265,12 +268,14 @@ object SystemHookUtils {
         if (isGlobalMode) {
             if (uid >= 10000) {
                 if (cleanPkg != null && !EXEMPT_PACKAGES.contains(cleanPkg)) {
-                    XposedBridge.log("[SysHook] GlobalMode match: explicitPkg=$explicitPackage (cleanPkg=$cleanPkg, uid=$uid)")
+                    // 全局模式下每次 IPC 都会命中，不节流时实测 ~56 行/秒、4 分钟刷满一个 4MB 日志文件
+                    //（真机 2026-11-16 21:45 窗口），与白名单分支同款 5 秒节流
+                    logWhitelistMatch("gm:$uid:$cleanPkg", "[SysHook] GlobalMode match: explicitPkg=$explicitPackage (cleanPkg=$cleanPkg, uid=$uid)")
                     return true
                 }
                 val nonExempt = callingPackages.filter { !EXEMPT_PACKAGES.contains(it.substringBefore(":")) }
                 if (nonExempt.isNotEmpty()) {
-                    XposedBridge.log("[SysHook] GlobalMode match: callingPkgs=$nonExempt (uid=$uid)")
+                    logWhitelistMatch("gmc:$uid:${nonExempt.first()}", "[SysHook] GlobalMode match: callingPkgs=$nonExempt (uid=$uid)")
                     return true
                 }
             }

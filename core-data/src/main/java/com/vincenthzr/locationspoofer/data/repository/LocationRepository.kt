@@ -13,9 +13,6 @@ import com.vincenthzr.locationspoofer.utils.LSPosedManager
 import com.vincenthzr.locationspoofer.utils.RootManager
 import com.vincenthzr.locationspoofer.utils.SettingsManager
 import com.vincenthzr.locationspoofer.utils.SpoofMode
-import com.vincenthzr.locationspoofer.utils.XposedModuleStatus
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -46,22 +43,17 @@ class LocationRepository(
         val hasRoot = rootManager.checkRootAccess()
 
         if (settingsManager.isSpoofingActive) {
-            // 进程刚启动时框架服务还没连上，模块看起来"未生效"；先等一会儿再判断模式，
-            // 免得 Root 用户开机恢复时被误判成免 Root 模式
-            withTimeoutOrNull(MODULE_CONNECT_TIMEOUT_MS) { XposedModuleStatus.isModuleActive.first { it } }
-            val lastLat = settingsManager.lastSpoofedLat.toDoubleOrNull() ?: 0.0
-            val lastLng = settingsManager.lastSpoofedLng.toDoubleOrNull() ?: 0.0
-            if (lastLat != 0.0 && lastLng != 0.0) {
-                startSpoofing(
-                    context, lastLat, lastLng,
-                    "STILL", 0f, System.currentTimeMillis(),
-                    emptyList(), false,
-                    settingsManager.getAppCoordinateSystems(),
-                    mockWifi = settingsManager.mockWifi,
-                    mockCell = settingsManager.mockCell,
-                    mockBluetooth = settingsManager.mockBluetooth,
-                    enableJitter = settingsManager.enableJitter
-                )
+            // Root 模式下模拟由 system_server 的 Hook 心跳持续投递，不依赖本 App 进程存活；
+            // App 进程死亡/更新后重新 startSpoofing() 会发布一份"定点 + 无路线 + 新 start_timestamp"
+            // 的全新会话，把正在运行的路线模拟覆盖掉——目标 App 瞬间跳到 lastSpoofed 点
+            //（真机复现 2026-11-16 21:48：重装 APK 后 MY_PACKAGE_REPLACED + 用户打开 App 各触发一次，
+            // 路线推进位置 → 目标点 449.7m 跳变）。这里只确保前台保活服务在跑，不重写框架配置。
+            if (!spoofingServiceController.isRunning) {
+                val lastLat = settingsManager.lastSpoofedLat.toDoubleOrNull() ?: 0.0
+                val lastLng = settingsManager.lastSpoofedLng.toDoubleOrNull() ?: 0.0
+                if (lastLat != 0.0 && lastLng != 0.0) {
+                    spoofingServiceController.startForeground(context, lastLat, lastLng, isMockMode())
+                }
             }
         } else if (spoofingServiceController.isRunning) {
             stopSpoofing(context)
@@ -150,6 +142,19 @@ class LocationRepository(
         )
 
         spoofingServiceController.startForeground(context, lat, lng, isMockMode())
+
+        // Root 模式下对系统级 Hook 的目标 App 施加后台保活豁免（deviceidle 白名单 + appops 后台运行
+        // 允许 + active 桶）：目标切后台不被冻结器冻结/杀死，定位投递才不会因为 binder 缓冲无人消费
+        // 而降频（SystemLocationServiceHooker 的冻结降频是兜底，不是首选）。免 Root 模式无 root
+        // shell，跳过。
+        if (!isMockMode()) {
+            val targets = configManager.currentConfig()?.optJSONArray("system_hook_packages")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it, null) }
+            }.orEmpty()
+            if (targets.isNotEmpty()) {
+                rootManager.applyTargetKeepAliveExemptions(targets)
+            }
+        }
     }
 
     suspend fun stopSpoofing(context: Context) {
@@ -187,6 +192,9 @@ class LocationRepository(
     }
 
     val isFloatingJoystickShowing: Boolean get() = spoofingServiceController.isFloatingJoystickShowing
+
+    /** 最近一次发布的完整配置（含路线几何/速度/模式），UI 恢复路线会话显示用；无会话时为 null */
+    fun currentConfig(): org.json.JSONObject? = configManager.currentConfig()
 
     fun setFloatingJoystickVisible(context: Context, visible: Boolean) =
         spoofingServiceController.setFloatingJoystickVisible(context, visible)
@@ -302,9 +310,5 @@ class LocationRepository(
 
     suspend fun deleteSavedRoute(route: SavedRouteEntity) {
         savedRouteDao.deleteSavedRoute(route)
-    }
-
-    private companion object {
-        const val MODULE_CONNECT_TIMEOUT_MS = 3_000L
     }
 }

@@ -57,6 +57,11 @@ fun FeaturesTab(
 ) {
     val isDark = isAppInDarkTheme()
     val context = LocalContext.current
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），下面的回调里直接用
+    val exportSuccessText = stringResource(R.string.export_success)
+    val exportFailedText = stringResource(R.string.export_failed)
+    val importParseFailedText = stringResource(R.string.import_parse_failed)
+    val importMergeSuccessText = stringResource(R.string.import_merge_success)
 
     // 导出：先让用户选内容，再拉起系统选择器（SAF 必须在拉起前就知道要写什么）
     var exportCounts by remember { mutableStateOf<ImportExportCounts?>(null) }
@@ -73,7 +78,7 @@ fun FeaturesTab(
             viewModel.exportEnvironmentData(it, exportSelection) { success ->
                 Toast.makeText(
                     context,
-                    context.getString(if (success) R.string.export_success else R.string.export_failed),
+                    if (success) exportSuccessText else exportFailedText,
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -87,7 +92,7 @@ fun FeaturesTab(
                 if (pkg == null) {
                     Toast.makeText(
                         context,
-                        context.getString(R.string.import_parse_failed),
+                        importParseFailedText,
                         Toast.LENGTH_SHORT
                     ).show()
                 } else {
@@ -130,10 +135,10 @@ fun FeaturesTab(
                 pendingImportPackage = null
                 viewModel.applyImportPackage(pkg, selection) {
                     Toast.makeText(
-                        context,
-                        context.getString(R.string.import_merge_success),
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    context,
+                    importMergeSuccessText,
+                    Toast.LENGTH_SHORT
+                ).show()
                 }
             },
             onDismiss = { pendingImportPackage = null }

@@ -212,7 +212,7 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                                                             firstArg.accuracy = getJitteredAccuracy()
                                                             firstArg.speed = motion.speed
                                                             firstArg.bearing = motion.bearing
-                                                            firstArg.altitude = RouteEngine.realisticAltitude(config)
+                                                            firstArg.altitude = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
                                                             firstArg.time = System.currentTimeMillis()
                                                             firstArg.elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
                                                             try {
@@ -247,7 +247,7 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                                                                     loc.accuracy = getJitteredAccuracy()
                                                                     loc.speed = motion.speed
                                                                     loc.bearing = motion.bearing
-                                                                    loc.altitude = RouteEngine.realisticAltitude(config)
+                                                                    loc.altitude = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
                                                                     loc.time = System.currentTimeMillis()
                                                                     loc.elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
                                                                     try {
@@ -325,7 +325,7 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                             XposedHelpers.callMethod(fakeLoc, "setAccuracy", getJitteredAccuracy())
                             XposedHelpers.callMethod(fakeLoc, "setSpeed", motion.speed)
                             XposedHelpers.callMethod(fakeLoc, "setBearing", motion.bearing)
-                            XposedHelpers.callMethod(fakeLoc, "setAltitude", RouteEngine.realisticAltitude(config))
+                            XposedHelpers.callMethod(fakeLoc, "setAltitude", RouteEngine.realisticAltitude(config, effectiveSessionNow(config)))
                             XposedHelpers.callMethod(fakeLoc, "setTime", timeNow)
                             XposedHelpers.callMethod(fakeLoc, "setElapsedRealtimeNanos", android.os.SystemClock.elapsedRealtimeNanos())
                             try {
@@ -397,7 +397,7 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                     XposedHelpers.callMethod(fakeLoc, "setAccuracy", getJitteredAccuracy())
                     XposedHelpers.callMethod(fakeLoc, "setSpeed", motion.speed)
                     XposedHelpers.callMethod(fakeLoc, "setBearing", motion.bearing)
-                    XposedHelpers.callMethod(fakeLoc, "setAltitude", RouteEngine.realisticAltitude(config))
+                    XposedHelpers.callMethod(fakeLoc, "setAltitude", RouteEngine.realisticAltitude(config, effectiveSessionNow(config)))
                     XposedHelpers.callMethod(fakeLoc, "setTime", System.currentTimeMillis())
                     XposedHelpers.callMethod(
                         fakeLoc, "setElapsedRealtimeNanos",

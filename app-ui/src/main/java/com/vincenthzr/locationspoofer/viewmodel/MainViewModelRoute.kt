@@ -583,7 +583,25 @@ private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint
         val (wifi, cell, bluetooth) = locationToJson(records, startPoint.lat, startPoint.lng)
         // 读环境数据期间已经点了停止：不再启动，免得路线在界面显示"已停止"时照样跑
         if (_uiState.value.routePlanStage != RoutePlanStage.RUNNING) return@launch
-        _uiState.update { it.copy(collectedWifiJson = wifi, collectedCellJson = cell, collectedBluetoothJson = bluetooth) }
+        // canMock* 按"路线起点 50m 内有没有对应环境数据"重估：路线起点往往不是定位页当前评估过的点，
+        // 沿用定位页的 canMock* 会把空的 wifi/cell 环境配上 mock_*=true 下发，清零目标 App 的网络环境。
+        // locationToJson 空数据形状：wifi="{}"、cell="[]"、bluetooth="[]"（MainViewModelDataIO:196）
+        val hasLocalWifi = runCatching {
+            val obj = org.json.JSONObject(wifi)
+            obj.has("connectedWifi") || (obj.optJSONArray("nearbyWifi")?.length() ?: 0) > 0
+        }.getOrDefault(false)
+        val hasLocalCell = runCatching { org.json.JSONArray(cell).length() > 0 }.getOrDefault(false)
+        val hasLocalBt = runCatching { org.json.JSONArray(bluetooth).length() > 0 }.getOrDefault(false)
+        _uiState.update {
+            it.copy(
+                collectedWifiJson = wifi,
+                collectedCellJson = cell,
+                collectedBluetoothJson = bluetooth,
+                canMockWifi = hasLocalWifi,
+                canMockCell = hasLocalCell,
+                canMockBluetooth = hasLocalBt
+            )
+        }
         locationRepository.startSpoofing(
             context,
             startPoint.lat,
@@ -597,9 +615,13 @@ private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint
             _uiState.value.collectedWifiJson,
             _uiState.value.collectedCellJson,
             _uiState.value.collectedBluetoothJson,
-            _uiState.value.mockWifi,
-            _uiState.value.mockCell,
-            _uiState.value.mockBluetooth,
+            // 与定点启动路径（MainViewModelSpoofing.startSpoofing）保持同一门控：
+            // 开关开着但路线起点 50m 内没有对应的环境采集数据时，不能把 mock 开关原样下发——
+            // wifi_json 为空的 mock_wifi=true 会把目标 App 眼里的 Wi-Fi/基站/蓝牙环境整体清零，
+            // 触发"无法连接网络"与定位饥饿（真机复现 2026-11-16 晚间轮）。
+            _uiState.value.mockWifi && _uiState.value.canMockWifi,
+            _uiState.value.mockCell && _uiState.value.canMockCell,
+            _uiState.value.mockBluetooth && _uiState.value.canMockBluetooth,
             _uiState.value.enableJitter,
             speedMs = speed,
             stopAtDestination = _uiState.value.stopAtDestination,

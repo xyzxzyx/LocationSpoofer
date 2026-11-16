@@ -45,6 +45,8 @@ fun SaveRouteDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），两处回调共用
+    val saveSuccessText = stringResource(R.string.save_success)
     var routeName by remember { mutableStateOf("") }
     val focusRequester = remember { FocusRequester() }
     val textSecondary = AppColors.textSecondary(isDark)
@@ -137,7 +139,7 @@ fun SaveRouteDialog(
                                         viewModel.saveRoute(routeName, routePoints)
                                         Toast.makeText(
                                             context,
-                                            context.getString(R.string.save_success),
+                                            saveSuccessText,
                                             Toast.LENGTH_SHORT
                                         ).show()
                                         onDismiss()
@@ -208,7 +210,7 @@ fun SaveRouteDialog(
                                 viewModel.saveRoute(routeName, routePoints)
                                 Toast.makeText(
                                     context,
-                                    context.getString(R.string.save_success),
+                                    saveSuccessText,
                                     Toast.LENGTH_SHORT
                                 ).show()
                                 onDismiss()

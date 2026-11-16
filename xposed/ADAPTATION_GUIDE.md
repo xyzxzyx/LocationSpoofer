@@ -103,7 +103,7 @@ adb shell dumpsys package android      # 查看 framework 包的版本/签名信
 
 上面讲的都是"怎么找到目标类"，找到之后**别把各家的类名/差异堆进同一个 Hook 函数里**——差异统一收进 [`hooks/vendor/`](src/main/java/com/vincenthzr/locationspoofer/xposed/hooks/vendor/) 下的适配器。
 
-共享 Hook 代码通过 `SystemClassLocator.locate(组件, classLoader, …)` 查找系统服务类；各系统的类名候选写在 `vendor/profiles/` 下各自的 `object` 里。系统识别规则（设备画像 → 系统家族）在 `core-geo` 的 `RomRules` 里，Hook 端和 App 端共用。目前只有 AOSP 基线适配器（Pixel 实测）。
+共享 Hook 代码通过 `SystemClassLocator.locate(组件, classLoader, …)` 查找系统服务类；各系统的类名候选写在 `vendor/profiles/` 下各自的 `object` 里，大版本差异放在 `profiles/versions/`。系统识别规则（设备画像 → 系统家族）在 `core-geo` 的 `RomRules` 里，Hook 端和 App 端共用。所有家族都有适配器，但只有已实机确认的差异会改变 AOSP 基线挂载路径。
 
 新增一个系统要改哪些文件，见该包内的 [`README.md`](src/main/java/com/vincenthzr/locationspoofer/xposed/hooks/vendor/README.md)。
 
@@ -111,7 +111,8 @@ adb shell dumpsys package android      # 查看 framework 包的版本/签名信
 
 ## OEM 定制 ROM 的特殊坑
 
-* **小米 HyperOS / MIUI**：会在系统定位、Wi-Fi、AppOps 等服务里插入自己的风控/检测逻辑（对应本项目 `AntiDetectionHooker.kt`、`SystemAppOpsHooker.kt` 里专门处理的部分），排查时除了看 AOSP 对应类，还要留意 `com.miui.*`、`com.xiaomi.*` 包名下有没有相关的辅助类参与了判断。
+* **小米 HyperOS / MIUI**：会在系统定位、Wi-Fi、AppOps 等服务里插入自己的风控/检测逻辑（对应本项目 `AntiDetectionHooker.kt`、`SystemAppOpsHooker.kt` 里专门处理的部分），排查时除了看 AOSP 对应类，还要留意 `com.miui.*`、`com.xiaomi.*` 包名下有没有相关的辅助类参与了判断。其自有的定位融合服务通过 `HyperOsVendor.additionalExemptPackages` 保持豁免。
+* **ColorOS / OxygenOS**：`com.oplus.location` / `com.oplus.locationproxy` 是厂商自有定位组件，不能被喂假坐标；ColorOS 16（API 36）另补了两代 BLE 扫描入口与 ConnectivityService 候选。旧版 v3 的专用框架派发器依赖当前 4.0.0 已移除的生命周期接口，未直接移植，完整链路仍以真机 Hook 状态页为准。
 * **配置传递由框架负责**：配置统一通过 libxposed 远程配置传给系统进程，不再通过 RootManager 注入配置文件读取规则。适配时检查框架是否支持远程配置、Hook 状态报告中的配置来源与发布时间，不要恢复公共临时配置副本或放宽 SELinux 授权。
 * **APEX 模块版本漂移**：同一 Android 大版本号下，不同设备的 Google Play 系统更新（Project Mainline）可能已经把 APEX 模块升级到了不同的小版本，AOSP 源码 tag 对应的 APEX 代码不一定和真机完全一致，遇到诡异的方法签名不匹配问题时，优先信真机反编译结果，不要迷信源码 tag。
 

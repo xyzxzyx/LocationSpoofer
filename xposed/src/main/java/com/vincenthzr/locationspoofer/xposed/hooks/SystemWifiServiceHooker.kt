@@ -209,11 +209,14 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
 
-            // mock_wifi 单独关闭时：目标应用仍处于全局/白名单模拟范围内，绝不能把真实周边 Wi-Fi
-            // 透传给它（会暴露真实位置、与已伪造的 GPS 坐标产生矛盾触发风控），但也不能像旧版本
-            // 那样用坐标 Hash 兜底伪造一批假热点——用户关闭该开关就是不想让 Wi-Fi 子系统参与模拟，
-            // 正确行为是让目标应用看到"周边无 Wi-Fi"（空列表），而不是真实数据或另一份假数据。
+            // 门控语义与 App 侧 WifiScanResultHooker 一致：mock_wifi=false = 用户没有开启 Wi-Fi 伪造
+            // → 网络子系统 hook 全部透传真实数据。旧语义"返回空列表"会把目标 App 眼里的真实网络
+            // 环境清零，配合 App 侧透传后系统侧仍是最后一道注入点，导致"无法连接网络"误判
+            // （真机复现：运动校园 hook 后点开始模拟即提示无网络，设备实际有网），不能回退。
             val mockWifi = config.optBoolean("mock_wifi", true)
+            if (!mockWifi) {
+                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            }
 
             val fakeList = java.util.ArrayList<Any>()
             val wifiObj = config.optJSONObject("wifi_json")
@@ -393,10 +396,16 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
 
+            // 门控语义与 App 侧 WifiConnectionInfoHooker 一致：mock_wifi=false 时透传真实连接信息。
+            // 旧语义在此处汇报"未连接任何 Wi-Fi"（BSSID=02:00:00:00:00:00、RSSI=-127），会把目标
+            // App 眼里的真实网络环境清零，触发"无法连接网络"误判（真机复现），不能回退。
             val mockWifi = config.optBoolean("mock_wifi", true)
+            if (!mockWifi) {
+                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            }
 
             val wifiObj = config.optJSONObject("wifi_json")
-            val isConnected = mockWifi && (wifiObj?.optBoolean("isConnected", false) ?: false)
+            val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
             val connectedWifi = if (isConnected) wifiObj!!.optJSONObject("connectedWifi") else null
 
             val ssidVal: String
@@ -407,17 +416,7 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
             val levelVal: Int
             val networkIdVal: Int
 
-            if (!mockWifi) {
-                // 开关关闭：既不能泄露真实 BSSID/SSID，也不伪造一份假连接——
-                // 直接汇报"未连接任何 Wi-Fi"，与 mock_wifi 关闭时 getScanResults 返回空列表的语义一致。
-                ssidVal = "<unknown ssid>"
-                bssidVal = "02:00:00:00:00:00"
-                freqVal = 0
-                macAddressVal = "02:00:00:00:00:00"
-                linkSpeedVal = -1
-                levelVal = -127
-                networkIdVal = -1
-            } else if (isConnected && connectedWifi != null) {
+            if (isConnected && connectedWifi != null) {
                 val rawSsid = connectedWifi.optString("ssid", "")
                 ssidVal = if (rawSsid.isEmpty() || rawSsid == "<unknown ssid>") "HOME_WIFI" else rawSsid
                 bssidVal = connectedWifi.optString("bssid", "02:00:00:00:00:00")
@@ -530,12 +529,12 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                         return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                     }
                     val mockWifi = config.optBoolean("mock_wifi", true)
-                    val fakeList = java.util.ArrayList<Any>()
                     if (!mockWifi) {
-                        // 与 getScanResults 一致：开关关闭时返回空列表，既不泄露真实热点也不伪造假数据
-                        logWifi("[SysWifi] WifiScanningServiceImpl.getSingleScanResults suppressed (mock_wifi off) for ${explicitPkg ?: "caller"}")
-                        return@hookAllMethods fakeList
+                        // 与 getScanResults 一致：mock_wifi=false 时透传真实单次扫描结果，
+                        // 不再返回空列表（空列表会清零目标 App 的网络环境，触发"无法连接网络"误判）
+                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                     }
+                    val fakeList = java.util.ArrayList<Any>()
                     val scanResultClass = XposedHelpers.findClass("android.net.wifi.ScanResult", classLoader)
                     val baseTimestamp = android.os.SystemClock.elapsedRealtimeNanos()
                     val rng = Random()
@@ -636,11 +635,11 @@ internal fun LocationHooker.installConnectivityHooks(connClazz: Class<*>, classL
                 val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)
                 if (!isTarget) return@hookAllMethods currentResult
 
-                // 注意：这里不受 mock_wifi 开关控制——sanitizeNetworkCapabilities 只是清除真实
-                // BSSID/SSID（关闭时退化为按坐标生成的中性标识），不是"伪造一整套假热点列表"，
-                // 所以不属于开关想要关闭的范畴；真正受开关控制的是 getScanResults/getConnectionInfo
-                // 里"是否展示一份完整的假 Wi-Fi 环境"。这里永远执行，避免真实 BSSID 通过
-                // NetworkCapabilities 泄露给目标应用，与已伪造的 GPS 坐标产生矛盾触发风控。
+                // 门控语义与 App 侧 ConnectivityHooker 一致：mock_wifi=false 时透传真实
+                // NetworkCapabilities（含真实 WifiInfo）。旧语义无条件替换 mTransportInfo，
+                // 把真实网络标识换成按坐标生成的假 SSID/BSSID，会让按 Wi-Fi 状态判网的目标
+                // App 误判"无法连接网络"（真机复现），不能回退。
+                if (!config.optBoolean("mock_wifi", true)) return@hookAllMethods currentResult
 
                 try {
                     sanitizeNetworkCapabilities(currentResult, config, classLoader, explicitPkg)

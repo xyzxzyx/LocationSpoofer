@@ -13,7 +13,8 @@ import com.vincenthzr.locationspoofer.vendor.VendorProfile
  * 适配器，运行时按 [priority] 选出唯一命中的适配器，选不到时落到 AOSP 基线。
  *
  * 最常见的差异是系统服务实现类名不同：覆写 [classCandidates] 给出该机型上的候选类名；
- * 需要调整豁免名单时覆写 [removedBaseExemptPackages]。
+ * 厂商自有的定位融合服务要通过 [additionalExemptPackages] 追加豁免；只有基线豁免需要按
+ * 机型取消时才覆写 [removedBaseExemptPackages]。
  *
  * 实现要求：**无状态、可安全并发调用**。适配器实例是单例（`object`），不要在其中持有可变状态。
  */
@@ -51,6 +52,16 @@ interface SystemHookVendor {
      * 所以 OEM 适配器即使只覆盖了个别组件，其它组件仍能自动享受基线兜底。默认返回空列表（完全走基线）。
      */
     fun classCandidates(component: SystemComponent): List<String> = emptyList()
+
+    /**
+     * 厂商自有、绝对不能模拟的系统包名。
+     *
+     * 用于收纳定位融合 / 场景感知 / 省电策略服务等只在本家族上存在的组件：喂给它们假坐标
+     * 会让厂商自身的定位链路互相打架。跨机型通用的豁免名单仍维护在
+     * [com.vincenthzr.locationspoofer.xposed.hooks.SystemHookUtils] 的基线部分。
+     * 默认返回空集合。
+     */
+    fun additionalExemptPackages(): Set<String> = emptySet()
 
     /**
      * 通用基线豁免名单里，本机型要**取消豁免**、改为照常模拟的包名。

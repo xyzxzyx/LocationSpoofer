@@ -50,9 +50,14 @@ class MockLocationPusher(private val context: Context) {
         val motion = RouteEngine.calculateCurrentPosition(config, now)
         // 配置里的坐标是 GCJ-02，系统定位接口统一用 WGS-84
         val wgs = CoordinateUtils.gcj02ToWgs84(motion.lat, motion.lng)
-        val (lat, lng) = if (config.optBoolean("enable_jitter", true)) jitter.apply(wgs.lat, wgs.lng) else wgs.lat to wgs.lng
+        // 确定性抖动：偏移只依赖绝对时间，与 Hook 层、其他进程同一时刻完全一致
+        val enableJitter = config.optBoolean("enable_jitter", true)
+        val (lat, lng) = if (enableJitter) {
+            val (dLat, dLng) = jitter.drift(now / 1000.0)
+            wgs.lat + dLat to wgs.lng + dLng
+        } else wgs.lat to wgs.lng
         val altitude = RouteEngine.realisticAltitude(config, now)
-        val accuracy = jitter.accuracy()
+        val accuracy = jitter.accuracy(now / 1000.0, enableJitter)
         val satellites = config.optInt("satellite_count", 20)
 
         for (provider in providers) {

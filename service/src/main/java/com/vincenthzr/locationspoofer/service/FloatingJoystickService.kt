@@ -554,6 +554,8 @@ private fun RowScope.TabButton(
     }
 }
 
+// 默认路线名只在表单首次出现时生成一次，无需跟随语言切换刷新
+@SuppressLint("NonObservableLocale")
 @Composable
 private fun SaveRecordingForm(palette: Palette, onSave: (String) -> Unit, onDiscard: () -> Unit) {
     val defaultName = stringResource(

@@ -100,6 +100,8 @@ fun SystemAdaptationScreen(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    // 带动态参数的格式串：hoist 模板后在回调里 .format(...)（lint: LocalContextGetResourceValueCall）
+    val restartHookedAppsDoneTemplate = stringResource(R.string.restart_hooked_apps_done)
     val hookReports = state.hookReports
     val hookLoading = state.hookLoading
     LaunchedEffect(Unit) {
@@ -334,7 +336,7 @@ fun SystemAdaptationScreen(
                 viewModel.confirmRestartHookedApps { count ->
                     Toast.makeText(
                         context,
-                        context.getString(R.string.restart_hooked_apps_done, count),
+                        restartHookedAppsDoneTemplate.format(count),
                         Toast.LENGTH_SHORT
                     ).show()
                 }

@@ -409,7 +409,7 @@
     <string name="altitude_variation">Variation</string>
     <string name="altitude_variation_off">Fixed</string>
     <string name="altitude_variation_value">±%1$d m</string>
-    <string name="altitude_variation_desc">Rises and falls gently like terrain: the same spot always has the same altitude and slopes stay under 8%, so larger ranges change more gradually</string>
+    <string name="altitude_variation_desc">Rises and falls gently like terrain: the same spot always has the same altitude and slopes stay under 8 percent, so larger ranges change more gradually</string>
     <string name="satellite_count">Satellite Count</string>
     <string name="tag_bluetooth">Bluetooth</string>
     <string name="tag_cell">Cell</string>

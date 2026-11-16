@@ -538,6 +538,10 @@ internal fun LocationHooker.hookConnectivityLayer(
             val result = chain.proceed(chain.args.toTypedArray())
             val config = readConfig() ?: return@hookMethod result
             if (!config.optBoolean("active", false)) return@hookMethod result
+            // 过滤 wlan/p2p 接口属于 Wi-Fi 伪造行为：mock_wifi=false 时必须透传真实接口列表，
+            // 否则目标 App 与第三方 SDK 枚举本地 IP 全部失败会误判"无网络"
+            // （真机复现：运动校园点开始模拟后提示无法连接网络，而设备实际有网）
+            if (!config.optBoolean("mock_wifi", true)) return@hookMethod result
             val enumResult = result as? java.util.Enumeration<*> ?: return@hookMethod result
             val filtered = java.util.Collections.list(enumResult).filter { iface ->
                 val name = try {

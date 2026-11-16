@@ -156,10 +156,13 @@ internal fun LocationHooker.hookSystemTelephonyService(classLoader: ClassLoader)
                         return@hookAllMethods bundle
                     }
 
-                    if (returnType.name.contains("CellIdentity")) {
-                        try {
-                            val cellIdentityGsmClass = XposedHelpers.findClassIfExists("android.telephony.CellIdentityGsm", classLoader)
-                                ?: XposedHelpers.findClassIfExists("android.telephony.CellIdentityGsm", android.telephony.CellIdentity::class.java.classLoader)
+                        if (returnType.name.contains("CellIdentity")) {
+                            try {
+                                // 先用调用方 classloader 找 CellIdentityGsm；找不到再退回系统 classloader
+                                // （与旧写法用 CellIdentity 的 classloader 等价，框架类对两者都可见）。
+                                // 注意不能直接引用 android.telephony.CellIdentity（API 28+），minSdk 26 下会触发 NewApi。
+                                val cellIdentityGsmClass = XposedHelpers.findClassIfExists("android.telephony.CellIdentityGsm", classLoader)
+                                    ?: XposedHelpers.findClassIfExists("android.telephony.CellIdentityGsm", null)
                             if (cellIdentityGsmClass != null) {
                                 val fakeIdentity = this@hookSystemTelephonyService.constructCellIdentityByType(
                                     "GSM", cellIdentityGsmClass, 460, "460", 0, "00", lac, cid, 0

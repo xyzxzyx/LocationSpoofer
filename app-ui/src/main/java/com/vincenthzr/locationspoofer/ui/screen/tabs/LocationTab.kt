@@ -112,6 +112,14 @@ fun LocationTab(
     onCollectionRouteSelected: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），回调里直接用
+    val importMergeSuccessText = stringResource(R.string.import_merge_success)
+    val favoriteFailedText = stringResource(R.string.favorite_failed)
+    // 带动态参数的格式串：hoist 模板后在回调里 .format(...)
+    val locatedToSavedPointTemplate = stringResource(R.string.located_to_saved_point)
+    val pinnedCollectedToastTemplate = stringResource(R.string.pinned_collected_location_toast)
+    val favoritedToastTemplate = stringResource(R.string.favorited_toast)
+    val unfavoritedToastTemplate = stringResource(R.string.unfavorited_toast)
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val spoofingUiState by viewModel.spoofingUiState.collectAsState()
@@ -159,7 +167,7 @@ fun LocationTab(
     ) { uri ->
         uri?.let {
             viewModel.importEnvironmentData(it) {
-                Toast.makeText(context, context.getString(R.string.import_merge_success), Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, importMergeSuccessText, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -329,7 +337,7 @@ fun LocationTab(
                         mapController?.animateCamera(location.lat, location.lng, 17.5f)
                         Toast.makeText(
                             context,
-                            context.getString(R.string.located_to_saved_point, location.name),
+                            locatedToSavedPointTemplate.format(location.name),
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -502,24 +510,22 @@ fun LocationTab(
                 }
                 Toast.makeText(
                     context,
-                    context.getString(R.string.pinned_collected_location_toast, label),
+                    pinnedCollectedToastTemplate.format(label),
                     Toast.LENGTH_SHORT
                 ).show()
             },
             onFavorite = { item ->
                 viewModel.toggleCollectedLocationFavorite(item.location.id) { result ->
                     val message = when (result) {
-                        is FavoriteToggleResult.Added -> context.getString(
-                            R.string.favorited_toast,
+                        is FavoriteToggleResult.Added -> favoritedToastTemplate.format(
                             result.name
                         )
 
-                        is FavoriteToggleResult.Removed -> context.getString(
-                            R.string.unfavorited_toast,
+                        is FavoriteToggleResult.Removed -> unfavoritedToastTemplate.format(
                             result.name
                         )
 
-                        FavoriteToggleResult.Failed -> context.getString(R.string.favorite_failed)
+                        FavoriteToggleResult.Failed -> favoriteFailedText
                     }
                     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                 }
@@ -541,7 +547,7 @@ fun LocationTab(
                 onIntent(SpoofingIntent.SetSavedLocationsVisible(false))
                 Toast.makeText(
                     context,
-                    context.getString(R.string.located_to_saved_point, location.name),
+                    locatedToSavedPointTemplate.format(location.name),
                     Toast.LENGTH_SHORT
                 ).show()
             },
