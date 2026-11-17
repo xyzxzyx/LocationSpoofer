@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for reporting an issue! Please ensure you have read the [Documentation](README_EN.md) and searched [existing issues](https://github.com/liliwiki/LocationSpoofer/issues) before submitting.
+        Thank you for reporting an issue! Please ensure you have read the [Documentation](README_EN.md) and searched [existing issues](https://github.com/hub66613/LocationSpoofer/issues) before submitting.
 
   - type: input
     id: app_version
@@ -23,6 +23,8 @@ body:
       label: Android Version
       description: What Android OS version is running on your device?
       options:
+        - "Android 17 (API 37)"
+        - "Android 16 (API 36)"
         - "Android 15 (API 35)"
         - "Android 14 (API 34)"
         - "Android 13 (API 33)"
@@ -41,9 +43,9 @@ body:
       label: Root Solution & Framework
       description: Which Root manager and LSPosed framework are you using?
       options:
-        - "KernelSU + LSPosed (API 101+)"
-        - "APatch + LSPosed (API 101+)"
-        - "Magisk + LSPosed (API 101+)"
+        - "KernelSU + LSPosed (API 102+)"
+        - "APatch + LSPosed (API 102+)"
+        - "Magisk + LSPosed (API 102+)"
         - "Other Root / Xposed environment"
     validations:
       required: true
@@ -112,5 +114,5 @@ body:
       options:
         - label: I have searched existing issues to ensure this is not a duplicate.
           required: true
-        - label: I have granted Root permissions and enabled the module in LSPosed with the target app selected in scope.
+        - label: I have granted Root permissions and enabled the module in LSPosed with System Framework, Phone and Bluetooth selected in scope.
           required: true

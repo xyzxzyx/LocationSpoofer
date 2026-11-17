@@ -99,7 +99,10 @@ Real GPS receivers naturally output coordinates with white-noise characteristics
   $$w_i = \frac{1}{d_i^2}$$
 
   to smoothly interpolate Wi-Fi RSSI and cell dBm levels, avoiding abrupt signal jumps.
-* **Fine-Grained Radio Management**: Manually select specific Wi-Fi APs, Cell Towers, or Bluetooth beacons to broadcast during simulation.
+* **Fine-Grained Radio Management & Manual Override**:
+  * Manually select specific Wi-Fi APs, cell towers, or Bluetooth beacons in "Manage Collected Data";
+  * Edit Wi-Fi SSID, BSSID, RSSI, channel/band, encryption type and cell tower records;
+  * Lock a specific environment snapshot from the home map; beyond the set range the interpolation resumes automatically.
 * **Full Wireless API Coverage**:
   * Hooks `WifiManager.getScanResults()`, `getConnectionInfo()`, `getConfiguredNetworks()`, `getDhcpInfo()`;
   * Hooks `TelephonyManager.getAllCellInfo()`, `getCellLocation()`, `getNetworkOperator()`, `getServiceState()`, `getSignalStrength()`, `PhoneStateListener`, `TelephonyCallback`;
@@ -109,6 +112,7 @@ Real GPS receivers naturally output coordinates with white-noise characteristics
   * OpenCellID: enter the API key from your account page (starts with `pk.`);
   * Saving checks each token online and shows whether it is valid;
   * Every lookup reports its result: how many records were found, none nearby, token rejected, quota used up, or network error. Nothing is made up when no data is found.
+* **Massive Data Spatial Indexing**: spatial indexing and pagination for efficient retrieval and storage of thousands of local and cloud radio records, keeping the UI and background scans smooth.
 
 ### 5. Satellite Matrix & NMEA Generation
 * **GnssStatus Matrix Injection**: Hooks `GnssStatus` with the satellite count taken from the `satellite_count` config (4–32), laid out as a **GPS / BeiDou / GLONASS / Galileo four-constellation rotation** (single-source `GnssConstellationTable` template) — GPS and BeiDou constellations are both non-empty under any config (previously the first 12 satellites were all BeiDou, so apps that only counted the GPS constellation judged "no GPS signal"). Injects PRNs, signal-to-noise ratios (CNR), azimuths, elevations, and correct `usedInFix` flags.
