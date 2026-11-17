@@ -10,7 +10,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0%2B-purple.svg)](https://kotlinlang.org)
 [![Compose](https://img.shields.io/badge/Jetpack-Compose-4285F4.svg)](https://developer.android.com/jetpack/compose)
 [![KernelSU](https://img.shields.io/badge/Root-KernelSU-orange.svg)](https://kernelsu.org)
-[![LSPosed](https://img.shields.io/badge/LSPosed-API%20101%2B-purple.svg)](https://github.com/LSPosed/LSPosed)
+[![LSPosed](https://img.shields.io/badge/LSPosed-API%20102%2B-purple.svg)](https://github.com/LSPosed/LSPosed)
 
 [简体中文](README.md) | [English](README_EN.md)
 
@@ -19,8 +19,8 @@
 ---
 
 > 本仓库是 [HuangZhuoRui/LocationSpoofer](https://github.com/HuangZhuoRui/LocationSpoofer) 3.0.0（已归档）的修改版，从 4.0.0 开始单独发布。
-> 主要改动：地图 / 路线 Key 改为用户自己填写，新增百度、谷歌路线规划与步行 / 驾车模式，Pixel（Android 17）实机适配，
-> 精简设置与界面。下载见 [Releases](https://github.com/liliwiki/LocationSpoofer/releases)。
+> 主要改动：地图 / 路线 Key 改为用户自己填写，新增百度、谷歌路线规划与步行 / 驾车模式，多 ROM 家族适配器（HyperOS / ColorOS 16 / OriginOS 等），
+> 精简设置与界面。下载见 [Releases](https://github.com/hub66613/LocationSpoofer/releases)。
 
 ---
 
@@ -36,7 +36,7 @@
 *   对连续定位坐标序列进行傅里叶变换（FFT）或离散度分析，识别非自然的静态固定点或机械式等速直线轨迹。
 
 **LocationSpoofer** 是专为应对深度风控检测而设计的**系统级虚拟定位与无线环境模拟方案**。
-项目基于 **KernelSU / APatch / Magisk** 获取底层 Root 权限，并利用 **LSPosed (libxposed API 101+)** 框架在 Zygote 阶段注入目标应用进程，以高物理契合度拦截并伪造所有与位置、卫星、基站、Wi-Fi、蓝牙、传感器相关的底层 API 响应，确保应用获取自洽且真实的虚假环境指纹。
+项目基于 **KernelSU / APatch / Magisk** 获取底层 Root 权限，并利用 **LSPosed (libxposed API 102+)** 框架在 Zygote 阶段注入目标应用进程，以高物理契合度拦截并伪造所有与位置、卫星、基站、Wi-Fi、蓝牙、传感器相关的底层 API 响应，确保应用获取自洽且真实的虚假环境指纹。
 
 ---
 
@@ -69,20 +69,18 @@
 * **零延迟计算**：Hook 阶段直接从预计算的内存数据读取坐标，避免高频回调中的重复三角函数开销。
 
 ### 2. GPS 物理抖动与步态模拟
-真实 GPS 芯片输出的坐标因电离层延迟、多径效应及接收机热噪声，天然具有高斯分布的白噪声特征。
-* **Ornstein-Uhlenbeck 随机过程**：引入物理学均值回归随机过程模型来生成自然位置抖动，其状态随机微分方程定义为：
+真实 GPS 芯片输出的坐标因电离层延迟、多径效应及接收机热噪声，天然具有白噪声特征。
+* **确定性抖动（4.0.1 重写）**：旧版是"每进程一份随机游走"——system_server、各被 Hook 的 App、NMEA 通道各自抽样，同一时刻不同通道坐标相差米级。新版是**绝对时间的确定性函数**（解析正弦叠加，无随机状态）：
+  * 慢漂移（40~200s 周期，≈2.0m 峰值）：轨迹线在规划路线两侧 ±2m 可见摆动（真实 GPS 轨迹形态）；
+  * 中频游走（8~22s，≈0.9m）：数秒节奏的位置游移，"抖动感"的主要来源；
+  * 高频不规律抖动（1.8~4s，≈0.4m）：配合 400ms（2.5Hz）投递节奏，位置标记每秒 2~3 次小范围跳动；
+  * 合成矢量 RMS ≈0.9m、峰值 ≤3.3m，与自报精度 1.5~3.5m 同量级（偏移不出精度圈）；
+  * 同一设备同一时刻，任何进程、任何通道算出**完全相同**的偏移（跨进程/跨通道一致）；
+  * `enable_jitter=false` 时偏移恒 0、精度恒 2.2，不消耗任何随机状态。
 
-  $$\mathrm{d}X_t = -\alpha X_t \mathrm{d}t + \sigma \mathrm{d}W_t$$
+* **高度（Altitude）与精度（Accuracy）慢漂移**：精度值与海拔高度动态波动（可配 `altitude_variation_m`），模拟大气对流层延迟与卫星几何分布的自然变化。
 
-  其中 $\sigma$ 为漂移强度，$\alpha$ 为均值回归系数（设定为 `0.05`，即每秒将当前漂移拉回 5%）。它产生符合物理规律的低频缓慢漂移，并在 3-Sigma 原则下严格有界（硬性限制在 4 米内），防止漂移发散引发异常。
-
-* **步频横向抖动（Gait Jitter）**：步行或跑步模式下，引擎沿当前移动方向的正交横向上施加高斯横向位移：
-
-  $$\Delta L_{\text{lateral}} = 0.15 \cdot \mathcal{N}(0, 1) \quad (\text{米})$$
-
-  模拟人类真实行走时身体左右晃动的步态特征。
-
-* **高度（Altitude）与精度（Accuracy）慢漂移**：精度值与海拔高度动态波动，模拟大气对流层延迟与卫星几何分布的自然变化。
+* **会话时间锚定（SessionStartAnchor）**：路线模式以 Hook 端首次读到新 `start_timestamp` 的时刻为起点（elapsed 归零），消除配置发布延迟（1~2s）被路线积分放大造成的起步偏差。
 
 ### 3. 反检测与 MultiDex 支持
 * **调用栈深度清洗（Stack Traces Scrubbing）**：拦截 `Throwable.getStackTrace` 和 `Thread.getStackTrace`，自动过滤移除包含 `de.robv.android.xposed`、`io.github.libxposed`、`org.lsposed` 等特征调用帧，阻止反作弊 SDK 在异常堆栈回溯中嗅探 Hook 框架。
@@ -118,13 +116,16 @@
 * **海量数据空间索引**：采用空间索引与分页机制，支持高效检索与存储数千条本地与云端无线电记录，保障界面与后台运行流畅。
 
 ### 5. 卫星矩阵与 NMEA 模拟
-* **GnssStatus 矩阵注入**：Hook 系统的 `GnssStatus` 类，模拟 20+ 颗包括 GPS、北斗、GLONASS 的卫星分布矩阵，注入 PRN 标识、信噪比（CNR）、俯仰角、方位角等，并正确汇报 `usedInFix` 状态。
-* **NMEA 语句流动态拼装**：劫持 `OnNmeaMessageListener` / `GpsStatus.NmeaListener`，根据当前模拟坐标、航向角、速度和卫星信息，动态拼装符合规范的原始 `$GPGGA`, `$GPRMC`, `$GPGSA`, `$GPGSV` 语句并计算校验和（Checksum）输出。
+* **GnssStatus 矩阵注入**：Hook 系统的 `GnssStatus`，卫星数由配置 `satellite_count`（4~32）决定，**GPS / 北斗 / GLONASS / Galileo 四星座轮转**布局（`GnssConstellationTable` 单源模板）——保证任意配置下 GPS 与北斗星座都非空（此前前 12 颗全北斗，只统计 GPS 星座的 App 会判"无 GPS 信号"）。注入 PRN、信噪比（CNR）、俯仰角、方位角，正确汇报 `usedInFix`。
+* **NMEA 语句流动态拼装与全句改写**（`NmeaRewrite`）：RMC/GGA/GLL 之外，GSA（PRN/DOP）与 GSV（可见卫星）也按模拟星座口径改写——此前 GSA/GSV 透传真实芯片数据，可反推真实位置且与伪造口径矛盾。句序超出模拟星历的整句丢弃。系统侧心跳统一从 `GnssConstellationTable` 构造 GGA/GSA/GSV，三处口径一致。
+* **系统级 GNSS 扇出重写**：Oplus 卫星面板等 uid=1000 内部组件与未勾选 App 的星历从 `GnssManagerService` 扇出点整批重写（`GNSS_STATUS_DISPATCH` / `GNSS_NMEA_DISPATCH` 组件）。
+* **卫星元数据保活注入**：派发 `Location` 对象时注入 `satellites` / `satellites_in_view` / `satellites_used_in_fix` 等 extras，全部走 `coerceIn(4, 32)` 与 GnssStatus/NMEA 同口径，`used_in_fix` 不超过 `visible`。GSA`, `$GPGSV` 语句并计算校验和（Checksum）输出。
 * **卫星元数据保活注入**：在向各大地图 SDK 派发 `Location` 对象时，强制在 `getExtras()` 中注入 `satellites=20`, `satellites_in_view=20`, `satellites_used_in_fix=18`，防止定位 SDK 判定无卫星搜星而丢弃 GPS 信号。
 
 ### 6. 传感器与步频模拟
-* **计步传感器联动**：Hook `SensorManager`，接管 `Sensor.TYPE_STEP_COUNTER`（总步数）和 `Sensor.TYPE_STEP_DETECTOR`（单步脉冲）。
-* **步态频率计算**：当开启路线模拟且处于步行或跑步状态时，根据移动距离与步长（默认按 `0.7m/步` 换算）自动生成平滑递增的步数事件，适配运动健康与校园跑打卡软件。
+* **进程内计步联动**：Hook `SensorManager`，接管 `Sensor.TYPE_STEP_COUNTER`（总步数）和 `Sensor.TYPE_STEP_DETECTOR`（单步脉冲），加速度计事件重写为步态合成波形（适配自计步的加固 SDK）。
+* **系统级步频兜底（native，4.0.1 新增）**：`native/locaccel`（重建自 3.0.19 的 `liblocation_accel.so`）在 system_server 内 hook `SensorService` 事件派发层，对白名单 uid **全局**注入步频与步态加速度——**运动应用不需要加入 LSPosed 作用域**。步频与 `calculateAutoCadence` 同源，云端通道（v3 的 installCloud/ECDSA）已全部剥离。
+* **步态频率计算**：路线模拟步行/跑步状态下按移动距离与步长自动生成平滑递增步数；到达终点或暂停时步频跟随速度门控归零，不会出现"位置停了步数还在涨"。
 
 ### 7. 路线规划与红绿灯模拟
 * **真实路网拟合**：支持多点路径规划，调用路网搜索算法拟合实际道路轮廓，防止直线穿墙。
@@ -133,6 +134,21 @@
 
 ### 8. 用户界面
 * 基于 Jetpack Compose 构建，采用现代毛玻璃质感、内阴影与阻尼手势拖拽设计，实现完全模块化与解耦的组件架构。
+
+### 9. 后台保活（2026-11-17 新增，ColorOS 16 真机驱动）
+
+针对 ColorOS/MIUI 对后台进程的 `Cached(nirvana)` 秒杀（实测切后台 ~1 秒进程被回收、定位投递 54 秒空窗）：
+
+* **路径 A（预防）**：hook 目标候选服务（高德 `APSService`、`RunLocationService`、`DaemonService` 等）的 onCreate，业务启动服务时立即叠加静默前台态（IMPORTANCE_MIN）——持有 FGS 的进程 OS 不按 Cached 回收
+* **路径 B（空闲补拉）**：进程存活但空闲时，进程内 self-start 一个候选服务并提升（15s 退避 + 3 败熔断）
+* **路径 C（杀后拉活）**：进程被杀后由 system_server（uid 1000，BG-FGS 启动检查豁免）拉活进程，注入的 hook 立即履行 startForeground 义务（10s 限频 + 30s 双 strike 熔断）
+* **心跳线程池化**：单 tick 150ms 上限 + 2 秒帧龄丢弃——单个冻结目标不再拖垮其它目标的定位刷新
+* 详见 [docs/FIELD-FIXES-2026-11-17.md](docs/FIELD-FIXES-2026-11-17.md) 的完整排查实录
+
+### 10. 诊断（Hook 运行状态页）
+
+* 每个系统进程把「选中了哪个适配器、每个组件在哪层找到了哪个类、各方法挂了几个重载、部署异常」写成 `/data/system/locationspoofer_status.json`，App 内"运行模式与适配 → Hook 运行状态"直接展示——排查适配问题不再需要导出 logcat
+* `load_kind` 字段区分 initial / hot-reload（排查"装机后没生效"类问题的关键信号：热重载不替换已运行进程里的旧 dex，需重启框架）
 
 ---
 
@@ -174,7 +190,7 @@
                │ 框架管理的远程偏好 / 配置文件 │
                └──────────────────────┬──────────────────────┘
                                       │ (框架通知 → 后台解码 → 原子更新内存缓存)
-                                      ▼ LSPosed / libxposed (API 101+) 注入
+                                      ▼ LSPosed / libxposed (API 102+) 注入
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                              目标 App 进程                              │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
@@ -208,7 +224,7 @@
 
 * **系统版本**：Android 8.0 (API 26) 及以上
 * **Root 方案**（免 Root 模式不需要）：已获取 Root 权限（推荐 [**KernelSU**](https://kernelsu.org) / **APatch** / **Magisk**）。
-* **Xposed 框架**（免 Root 模式不需要）：已安装并激活 **LSPosed (API 101+)** 或兼容 libxposed API 101+ 的框架环境。
+* **Xposed 框架**（免 Root 模式不需要）：已安装并激活 **LSPosed (API 102+)** 或兼容 libxposed API 102+ 的框架环境。
 
 ---
 
@@ -216,13 +232,13 @@
 
 ### 1. 安装
 
-从 [Releases](https://github.com/liliwiki/LocationSpoofer/releases) 下载 `arm64-v8a`（绝大多数手机）或 `armeabi-v7a`（32 位老机型）安装包。
+从 [Releases](https://github.com/hub66613/LocationSpoofer/releases) 下载 `arm64-v8a`（绝大多数手机）或 `armeabi-v7a`（32 位老机型）安装包。
 
 也可以自己编译：
 
 ```bash
 # 1. 克隆代码仓库
-git clone https://github.com/liliwiki/LocationSpoofer.git
+git clone https://github.com/hub66613/LocationSpoofer.git
 
 # 2. 编译 Debug APK 并直接安装到设备
 ./gradlew installDebug
@@ -309,9 +325,9 @@ LSPosed 模块没有生效时，软件自动使用免 Root 模式，通过系统
 * **UI 框架**：Jetpack Compose & Material Design 3，叠加第三方 [Miuix](https://github.com/miuix-kmp/miuix)（`top.yukonga.miuix.kmp`）提供的毛玻璃模糊底层能力，并在此之上自研 `ui/liquid` 组件包（改编自开源项目 AndroidLiquidGlass / ILoveWork，Apache-2.0）实现悬浮底栏、透镜折射与阻尼拖拽等 Liquid Glass 交互效果
 * **依赖注入**：Koin，按模块拆分为 `coreDataModule` / `serviceModule` / `viewModelModule` 三个子模块，由 `app` 模块的 `appModules` 统一聚合注册
 * **持久化存储**：Room Database (SQLite) + 空间索引（`core-data` 模块）
-* **网络与序列化**：OkHttp 3 + Kotlinx Serialization
+* **网络与序列化**：OkHttp 4 + Kotlinx Serialization
 * **地图组件**：AMap 3DMap SDK / BaiduMap SDK / Google Maps & Places SDK
-* **Xposed 框架**：LSPosed API 101+ / libxposed (Service 模式)，Hook 实现位于 `xposed` 模块的 `hooks/` 与 `hooks/network/` 子包
+* **Xposed 框架**：LSPosed API 102+ / libxposed (Service 模式)，Hook 实现位于 `xposed` 模块的 `hooks/` 与 `hooks/network/` 子包
 
 ---
 
