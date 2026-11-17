@@ -75,7 +75,9 @@ bool ElfImage::load(const char* path, std::string* error) {
         };
         for (uint16_t i = 0; i < shnum; ++i) {
             const uint8_t* sh = data_.data() + shoff + static_cast<size_t>(i) * shentsize;
-            const uint64_t type = *reinterpret_cast<const uint64_t*>(sh + 4);
+            // sh_type 是 4 字节字段，按 8 字节读会把 sh_flags 并进来导致比较恒假
+            //（与 locate.cpp findWriteGotOffset 同型修复）
+            const uint32_t type = *reinterpret_cast<const uint32_t*>(sh + 4);
             if (type != 2) continue;
             const uint64_t off = *reinterpret_cast<const uint64_t*>(sh + 24);
             const uint64_t cnt = *reinterpret_cast<const uint64_t*>(sh + 32);
@@ -86,7 +88,7 @@ bool ElfImage::load(const char* path, std::string* error) {
         if (symbols_.empty()) {
             for (uint16_t i = 0; i < shnum; ++i) {
                 const uint8_t* sh = data_.data() + shoff + static_cast<size_t>(i) * shentsize;
-                const uint64_t type = *reinterpret_cast<const uint64_t*>(sh + 4);
+                const uint32_t type = *reinterpret_cast<const uint32_t*>(sh + 4);
                 if (type != 11) continue;
                 const uint64_t off = *reinterpret_cast<const uint64_t*>(sh + 24);
                 const uint64_t cnt = *reinterpret_cast<const uint64_t*>(sh + 32);
@@ -130,10 +132,11 @@ std::vector<uint64_t> ElfImage::find_bytes(const void* pat, size_t len) const {
 }
 
 uint64_t ElfImage::find_cstr(const std::string& s) const {
-    if (s.empty() || s.size() > size_) return 0;
+    if (s.empty() || s.size() >= size_) return 0;
     const auto* data = data_.data();
     const size_t n = s.size();
-    for (uint64_t i = 0; i + n <= size_; ++i) {
+    // 终结符 data[i+n] 也要在文件范围内：循环上界用 i + n < size_（此前允许读到 data[size_]）
+    for (uint64_t i = 0; i + n < size_; ++i) {
         if (memcmp(data + i, s.data(), n) == 0 && data[i + n] == 0) return i;
     }
     return 0;
@@ -165,7 +168,7 @@ std::vector<uint64_t> decode_branches(const ElfImage& img, uint64_t funcVaddr, u
     const uint64_t limit = std::min<uint64_t>(funcSize, img.size() - off);
     for (uint64_t i = 0; i + 4 <= limit; i += 4) {
         const uint32_t ins = *reinterpret_cast<const uint32_t*>(img.data() + off + i);
-        if ((ins >> 26) == 0x25) { // B/BL immediate
+        if ((ins >> 26) == 0x25) { // BL immediate（B 是 0x05，此处只匹配 BL）
             const int32_t imm26 = static_cast<int32_t>(ins & 0x03ffffffu);
             const uint64_t target = funcVaddr + i +
                 (static_cast<int64_t>(imm26 << 6) >> 6) * 4;

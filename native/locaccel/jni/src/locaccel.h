@@ -1,15 +1,16 @@
-﻿// locaccel 鈥?system-level step/cadence spoofing engine (4.0.0 rebuild of v3 liblocation_accel.so).
+// locaccel — system-level step/cadence spoofing engine (4.0.0 rebuild of v3 liblocation_accel.so).
 //
 // Architecture (ported from v3 Ghidra decompilation, cleaned up):
 //   - hook target: android::SensorService::SensorEventConnection::sendEvents in
 //     /system/lib64/libsensorservice.so, replaced via ShadowHook (hook_func_addr_2).
 //     Unlike v3 (entry trampoline + 3 inline intercepts with lease write-back),
 //     this rebuild performs the whole batch rewrite inside the replacement and
-//     forwards the modified batch to the original 鈥?fewer fragile inline hooks.
+//     forwards the modified batch to the original — fewer fragile inline hooks.
 //   - engine: Snapshot (cadence/step-base/gate), StepDelivery per target uid,
 //     appendSteps forges STEP_COUNTER / STEP_DETECTOR events; real step events are
 //     neutralized by sensor_id = -1 (dropped by sendEvents' own filter).
-//   - ROM drift adaptation: target location is symbol-first, then typeinfo-string 鈫?//     vtable 鈫?constructor analysis (see locate.cpp).
+//   - ROM drift adaptation: target location is symbol-first, then typeinfo-string →
+//     vtable → constructor analysis (see locate.cpp).
 #pragma once
 
 #include <cstdint>
@@ -26,10 +27,6 @@
 // bridge maps 1:1; installCloud / cloud descriptors are intentionally gone).
 // ---------------------------------------------------------------------------
 extern "C" {
-
-// Load the engine and hook libsensorservice.so. Returns compatibility status
-// string on failure, "" on success (mirrors v3 compatibilityStatus()).
-const char* accel_install(const char* libraryPath);
 
 // (Re)configure the current motion snapshot. Doubles are bit-casts of Java
 // doubles; see Snapshot layout below. float[192] is the optional gait waveform.
@@ -130,6 +127,13 @@ namespace locaccel {
 // namespace; a global declaration here makes the call resolve to ::locate_targets
 // and dlopen fails with an unresolved symbol (seen on device 2026-11-16).
 bool locate_targets(const char* libraryPath, HookTargets* out, std::string* error);
+
+// Load the engine and hook libsensorservice.so. Returns the compatibility
+// status string ("installed" on success, failure reason otherwise).
+// C++ linkage on purpose: returns std::string (extern "C" + user-defined return
+// type is an ABI warning and both callers are the JNI wrappers in hooks.cpp).
+std::string accel_install(const char* libraryPath);
+std::string accel_compatibility_status();
 
 std::mutex& engine_mutex();
 Snapshot& snapshot();

@@ -67,16 +67,29 @@ bool findWriteGotOffset(const ElfImage& img, uint64_t* gotOffOut, std::string* e
     }
     for (uint16_t i = 0; i < sh.shnum; ++i) {
         const uint8_t* sec = data + sh.shoff + static_cast<size_t>(i) * sh.shentsize;
-        const uint64_t type = *reinterpret_cast<const uint64_t*>(sec + 4);
+        // sh_type 是 4 字节字段：按 8 字节读会把 sh_flags 高位并进来（.rela.dyn 实测
+        // 读出 0x0000000200000004），与 SHT_RELA(4) 的比较恒假，所有重定位段都会被跳过
+        const uint32_t type = readU32(sec + 4);
         if (type != 4) continue; // SHT_RELA only on arm64
         const uint64_t off = *reinterpret_cast<const uint64_t*>(sec + 24);
         const uint64_t cnt = *reinterpret_cast<const uint64_t*>(sec + 32);
-        const uint16_t link = *reinterpret_cast<const uint16_t*>(sec + 40);
+        const uint32_t link = readU32(sec + 40);
         if (link >= sh.shnum) continue;
+        // 重定位数组 / 符号表边界校验：段头字段不可信时不得越过文件末尾
+        if (off > img.size() || cnt > (img.size() - off) / 24) continue;
         const uint8_t* symSh = data + sh.shoff + static_cast<size_t>(link) * sh.shentsize;
         const uint64_t symOff = *reinterpret_cast<const uint64_t*>(symSh + 24);
         const uint64_t symCnt = *reinterpret_cast<const uint64_t*>(symSh + 32);
-        const uint64_t strOff = *reinterpret_cast<const uint64_t*>(symSh + 40);
+        if (symOff > img.size() || symCnt > (img.size() - symOff) / 24) continue;
+        // sh_link 是"关联段索引"不是文件偏移：须经 目标段头 → sh_offset 两跳解析。
+        // 此前直接把 sh_link|sh_info 的 8 字节读数当 strtab 偏移（≈0x100000008），
+        // strtab 指向文件外约 4GB 处，strcmp 即野指针解引用
+        const uint32_t strLink = readU32(symSh + 40);
+        if (strLink >= sh.shnum) continue;
+        const uint8_t* strSh = data + sh.shoff + static_cast<size_t>(strLink) * sh.shentsize;
+        const uint64_t strOff = *reinterpret_cast<const uint64_t*>(strSh + 24);
+        const uint64_t strSize = *reinterpret_cast<const uint64_t*>(strSh + 32);
+        if (strOff >= img.size() || strSize > img.size() - strOff) continue;
         const char* strtab = reinterpret_cast<const char*>(data + strOff);
         for (uint64_t j = 0; j < cnt; ++j) {
             const uint8_t* r = data + off + j * 24;
@@ -85,7 +98,7 @@ bool findWriteGotOffset(const ElfImage& img, uint64_t* gotOffOut, std::string* e
             if (r_sym >= symCnt) continue;
             const uint8_t* sy = data + symOff + r_sym * 24;
             const uint32_t nameOff = *reinterpret_cast<const uint32_t*>(sy);
-            if (nameOff > strOff + 0x100000) continue;
+            if (nameOff >= strSize) continue;
             if (strcmp(strtab + nameOff, kWriteMangled) != 0) continue;
             const uint32_t r_type = readU32(r + 8);
             if (r_type != kRJumpSlot && r_type != kRGlobDat) continue;

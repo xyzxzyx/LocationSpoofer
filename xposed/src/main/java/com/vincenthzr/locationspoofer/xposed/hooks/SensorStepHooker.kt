@@ -133,12 +133,6 @@ object SensorStepHooker {
                                 val handle = getSensorHandle(targetSensor)
                                 if (handle != null) {
                                     handleToTypeMap[handle] = targetSensor.type
-                                    // [INSTR-TEMP] handle 映射是否成功
-                                    if (targetSensor.type == Sensor.TYPE_ACCELEROMETER) {
-                                        XposedBridge.log("[AccelProbe] listener captured type=ACCELEROMETER handle=$handle mapped=true")
-                                    }
-                                } else if (targetSensor.type == Sensor.TYPE_ACCELEROMETER) {
-                                    XposedBridge.log("[AccelProbe] listener captured type=ACCELEROMETER handle=null mapped=false")
                                 }
 
                                 // 动态 Hook 该 Listener 的具体实现类中的 onSensorChanged 方法
@@ -176,13 +170,6 @@ object SensorStepHooker {
             val eventQueueClass = XposedHelpers.findClassIfExists("android.hardware.SystemSensorManager\$SensorEventQueue", classLoader)
                 ?: XposedHelpers.findClassIfExists("android.hardware.SystemSensorManager\$BaseEventQueue", classLoader)
                 ?: return
-            // [INSTR-TEMP] 验证真实传感器事件流是否被本 hook 重写
-            XposedBridge.log("[AccelProbe] eventQueue class=${eventQueueClass.name} methods=${eventQueueClass.declaredMethods.map { it.name }.distinct().joinToString(",")}")
-
-            var rewriteAccelSec = -1L
-            var rewriteAccelCount = 0
-            var unmatchedHandleSec = -1L
-            var unmatchedHandleCount = 0
 
             XposedHelpers.hookAllMethods(eventQueueClass, "dispatchSensorEvent") { chain, _ ->
                 val config = (XposedHelpers.module as? LocationHooker)?.readConfig()
@@ -204,30 +191,7 @@ object SensorStepHooker {
                         } else if (sensorType == Sensor.TYPE_ACCELEROMETER && values.size >= 3) {
                             if (speed > 0.1) {
                                 applySyntheticVibration(values, config, speed)
-                                // [INSTR-TEMP] 真实事件流被重写的统计
-                                val sec = System.currentTimeMillis() / 1000L
-                                if (sec != rewriteAccelSec) {
-                                    if (rewriteAccelSec != -1L) {
-                                        XposedBridge.log("[AccelProbe] rewrite stats sec=$rewriteAccelSec accelRewrites=$rewriteAccelCount unmatched=$unmatchedHandleCount")
-                                    }
-                                    rewriteAccelSec = sec
-                                    rewriteAccelCount = 0
-                                    unmatchedHandleSec = sec
-                                    unmatchedHandleCount = 0
-                                }
-                                rewriteAccelCount++
                             }
-                        } else {
-                            // [INSTR-TEMP] 未匹配 handle 的事件流（真实传感器是否走到这里）
-                            val sec = System.currentTimeMillis() / 1000L
-                            if (sec != unmatchedHandleSec) {
-                                if (unmatchedHandleSec != -1L) {
-                                    XposedBridge.log("[AccelProbe] unmatched stream stats sec=$unmatchedHandleSec accelRewrites=$rewriteAccelCount unmatched=$unmatchedHandleCount")
-                                }
-                                unmatchedHandleSec = sec
-                                unmatchedHandleCount = 0
-                            }
-                            unmatchedHandleCount++
                         }
                     }
                 }

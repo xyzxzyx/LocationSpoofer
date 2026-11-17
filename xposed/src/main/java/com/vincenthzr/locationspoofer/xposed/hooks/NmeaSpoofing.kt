@@ -104,7 +104,9 @@ internal fun LocationHooker.spoofNmeaMessage(sentence: String): String? {
         val config = readConfig() ?: return sentence
         if (!config.optBoolean("active", false)) return sentence
 
-        val motion = RouteEngine.calculateCurrentPosition(config)
+        // 与海拔字段（realisticAltitude(config, effectiveSessionNow)）同一时间基：缺省 now 是
+        // 裸墙钟，路线模式起步阶段经纬度会比同一条报文里的海拔/系统侧通道"超前"发布延迟的位移
+        val motion = RouteEngine.calculateCurrentPosition(config, effectiveSessionNow(config))
         val targetCoords = getAppTargetCoordinate(motion.lat, motion.lng, config, "WGS-84")
         val targetLat = targetCoords.first
         val targetLng = targetCoords.second
