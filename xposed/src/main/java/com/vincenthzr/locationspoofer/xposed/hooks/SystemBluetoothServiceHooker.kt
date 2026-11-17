@@ -21,11 +21,13 @@ import android.os.IInterface
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
 import com.vincenthzr.locationspoofer.xposed.hooks.network.*
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemComponent
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry
 import com.vincenthzr.locationspoofer.xposed.diagnostics.HookStatus
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemClassLocator
 import com.vincenthzr.locationspoofer.xposed.utils.*
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
 import java.util.Timer
 import java.util.TimerTask
 import java.util.concurrent.ConcurrentHashMap
@@ -90,9 +92,13 @@ internal fun LocationHooker.restoreSystemBleReloadState(value: Any?) {
 internal fun LocationHooker.hookSystemBluetoothService(classLoader: ClassLoader) {
     if (isBluetoothServiceHooked) return
 
-    // 扫描入口类：Android 17 的 le_scan.ScanBinder，或更早版本的 GattService（可能在 bluetooth APEX 里）；
-    // 都找不到时从 ServiceManager 里已注册的 GATT 服务实例拿真实类
-    var scanServiceClass = SystemClassLocator.locate(
+    // 扫描入口类：Android 17 的 le_scan.ScanBinder/ScanController，或更早版本的
+    // GattService（可能在 bluetooth APEX 里）；都找不到时从 ServiceManager 里已注册的
+    // GATT 服务实例拿真实类。
+    // HyperOS 4.0.5 真机实证：locate() 命中的第一个类（GattService）未必持有扫描入口方法
+    // （该 ROM 的 GattService 上 registerScanner/startScan/registerAndStartScan 全部不存在），
+    // 所以入口方法必须对"所有能解析到的候选类 + ServiceManager 捕获的真实服务类"逐个尝试。
+    val scanServiceClass = SystemClassLocator.locate(
         SystemComponent.BLUETOOTH_SCAN_SERVICE, classLoader,
         apexJars = listOf(
             "/apex/com.android.btservices/javalib/service-bluetooth.jar",
@@ -100,29 +106,34 @@ internal fun LocationHooker.hookSystemBluetoothService(classLoader: ClassLoader)
         )
     )
 
-    if (scanServiceClass == null) {
-        try {
-            val smClass = XposedHelpers.findClassIfExists("android.os.ServiceManager", classLoader)
-            val binder = if (smClass != null) {
-                XposedHelpers.callStaticMethod(smClass, "getService", "bluetooth_gatt") as? android.os.IBinder
-            } else null
-            if (binder != null) {
-                scanServiceClass = binder.javaClass
+    val entryClasses = LinkedHashSet<Class<*>>()
+    for (name in VendorRegistry.classCandidates(SystemComponent.BLUETOOTH_SCAN_SERVICE)) {
+        XposedHelpers.findClassIfExists(name, classLoader)?.let { entryClasses.add(it) }
+    }
+    // ServiceManager 里已注册的真实 GATT 服务实例类：OEM 把入口挪进自有子类时唯一可靠的落点
+    try {
+        val smClass = XposedHelpers.findClassIfExists("android.os.ServiceManager", classLoader)
+        val binder = smClass?.let {
+            XposedHelpers.callStaticMethod(it, "getService", "bluetooth_gatt") as? android.os.IBinder
+        }
+        if (binder != null) {
+            if (scanServiceClass == null) {
                 HookStatus.classFound(SystemComponent.BLUETOOTH_SCAN_SERVICE, binder.javaClass, "ServiceManager.getService")
                 sysLog("[SysBle] Captured GattService from ServiceManager.getService(\"bluetooth_gatt\"): ${binder.javaClass}")
             }
-        } catch (_: Throwable) {}
-    }
-
-    if (scanServiceClass == null) {
+            entryClasses.add(binder.javaClass)
+        }
+    } catch (_: Throwable) {}
+    if (scanServiceClass == null && entryClasses.isEmpty()) {
         sysLog("[SysBle] BLE scan service not found in com.android.bluetooth")
         return
     }
-
-    if (hookedCallbackClasses.putIfAbsent(scanServiceClass, true) != null) {
-        isBluetoothServiceHooked = true
-        return
-    }
+    scanServiceClass?.let { entryClasses.add(it) }
+    // 运行期发现的入口类可能不在候选名单里（OEM 子类），登记进状态报告的合并口径；
+    // 候选类本来就会参与合并，重复登记只会造成口径噪音
+    val candidateNames = VendorRegistry.classCandidates(SystemComponent.BLUETOOTH_SCAN_SERVICE).toSet()
+    entryClasses.filter { it.name !in candidateNames }
+        .forEach { HookStatus.linkClassToComponent(SystemComponent.BLUETOOTH_SCAN_SERVICE, it.name) }
 
     startSystemBleHeartbeat(classLoader)
 
@@ -131,15 +142,51 @@ internal fun LocationHooker.hookSystemBluetoothService(classLoader: ClassLoader)
     // - startScan：旧版本的第二步，扫描开始，立即派发一次虚拟信标；
     // - registerAndStartScan：Android 17 合并成一步。此刻客户端还没收到 scannerId，
     //   BluetoothLeScanner 会丢弃这之前到达的结果，所以首次派发延后一点，之后由心跳定时器持续推送。
-    hookScannerEntry(scanServiceClass, "registerScanner", classLoader, dispatchDelayMs = null)
-    hookScannerEntry(scanServiceClass, "startScan", classLoader, dispatchDelayMs = 0L, register = false)
-    hookScannerEntry(scanServiceClass, "registerAndStartScan", classLoader, dispatchDelayMs = 500L)
+    // 按优先级逐类尝试，挂上即停：委托链（如 ScanBinder → ScanController 同名方法）上
+    // 内外两层都 hook 会让同一次客户端调用登记两次、首波虚拟信标重复派发
+    var hookedEntries = 0
+    for (clazz in entryClasses) {
+        if (hookedCallbackClasses.putIfAbsent(clazz, true) != null) continue
+        var perClass = 0
+        perClass += hookScannerEntry(clazz, "registerScanner", classLoader, dispatchDelayMs = null)
+        perClass += hookScannerEntry(clazz, "startScan", classLoader, dispatchDelayMs = 0L, register = false)
+        perClass += hookScannerEntry(clazz, "registerAndStartScan", classLoader, dispatchDelayMs = 500L)
+        hookedEntries += perClass
+        if (perClass > 0) break
+    }
 
+    // OEM 兜底：已知方法名全部落空时，按签名找扫描入口——注册入口的共同特征是参数里带
+    // IScannerCallback（客户端回调句柄）。对每个命中签名的方法名照常装拦截器并记进状态报告，
+    // 适配日志里就能直接看到 OEM 实际用的入口名。
+    if (hookedEntries == 0) {
+        for (clazz in entryClasses) {
+            val names = LinkedHashSet<String>()
+            try {
+                for (m in clazz.declaredMethods) {
+                    if (Modifier.isStatic(m.modifiers) || m.isSynthetic || m.isBridge) continue
+                    if (m.name.startsWith("on") || m.name.startsWith("unregister") || m.name.startsWith("stop")) continue
+                    val hit = m.parameterTypes.any { p ->
+                        val n = p.name
+                        n == "android.bluetooth.le.IScannerCallback" || n.endsWith(".IScannerCallback")
+                    }
+                    if (hit) names.add(m.name)
+                }
+            } catch (_: Throwable) {}
+            if (names.isEmpty()) continue
+            sysLog("[SysBle] Known entries all missing on ${clazz.name}; signature fallback: $names")
+            for (n in names) {
+                hookedEntries += hookScannerEntry(clazz, n, classLoader, dispatchDelayMs = null)
+            }
+        }
+    }
+
+    sysLog("[SysBle] hookSystemBluetoothService done: entryClasses=${entryClasses.map { it.name }} hookedEntries=$hookedEntries")
     isBluetoothServiceHooked = true
 }
 
 /**
- * 在扫描入口方法前置拦截目标应用：
+ * 在扫描入口方法前置拦截目标应用。
+ * @return 实际挂上的重载数（0 = 这个系统版本上该方法不存在）
  * @param register 是否从参数里取出 IScannerCallback 登记为活跃扫描者（之后由心跳定时器持续派发虚拟信标）
  * @param dispatchDelayMs 非空时表示这次调用会开始扫描，在这么久之后立即派发一次虚拟信标
  */
@@ -149,8 +196,8 @@ private fun LocationHooker.hookScannerEntry(
     classLoader: ClassLoader,
     dispatchDelayMs: Long?,
     register: Boolean = true
-) {
-    try {
+): Int {
+    return try {
         XposedHelpers.hookAllMethods(serviceClass, methodName) { chain, _ ->
             try {
                 val config = readConfig()
@@ -185,9 +232,10 @@ private fun LocationHooker.hookScannerEntry(
                 sysLog("[SysBle] $methodName pre-hook error: $e")
             }
             return@hookAllMethods chain.proceed(chain.args.toTypedArray())
-        }
+        }.size
     } catch (e: Throwable) {
         sysLog("[SysBle] hook $methodName failed: $e")
+        0
     }
 }
 

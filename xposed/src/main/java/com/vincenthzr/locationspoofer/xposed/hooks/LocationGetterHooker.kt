@@ -312,12 +312,12 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != APP_PACKAGE_NAME) {
                     val bundle = (result as? android.os.Bundle) ?: android.os.Bundle()
-                    val satCount = config.optInt("satellite_count", 20)
+                    // 与 GnssStatus 引擎同口径（coerceIn(4,32)）：satellite_count=0/超界时
+                    // extras 与实际伪造的 GnssStatus 不矛盾，used_in_fix 也不会大于 visible
+                    val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                     bundle.putInt("satellites", satCount)
                     bundle.putInt("satellites_in_view", satCount)
-                    // 参与定位数不超过可见数：旧实现 coerceAtLeast(12) 在卫星数 <12 时
-                    // 会写出 used_in_fix > visible 的自相矛盾数据
-                    bundle.putInt("satellites_used_in_fix", satCount.coerceAtLeast(4))
+                    bundle.putInt("satellites_used_in_fix", satCount)
                     bundle.putInt("satellites_visible", satCount)
                     bundle.putBoolean("mockLocation", false)
                     result = bundle

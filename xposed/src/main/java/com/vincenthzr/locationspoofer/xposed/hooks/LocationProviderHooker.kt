@@ -26,6 +26,36 @@ import io.github.libxposed.api.*
 import com.vincenthzr.locationspoofer.APP_PACKAGE_NAME
 
 /**
+ * 各 OEM 上"原生就该存在"的 provider 名称白名单（失效版本抢救移植，来源：fakeloc
+ * `LocationHooks.kt` 的 STANDARD_PROVIDERS）：
+ *
+ * | 名称 | 来源 |
+ * |---|---|
+ * | `gps` / `network` / `passive` / `fused` | AOSP，所有版本 |
+ * | `gnss` / `nlp` | 部分 AOSP fork 与旧厂商树 |
+ * | `lbs` | MTK frameworks（含小米/OPPO 的 MTK 机型） |
+ * | `hiflp` | 高通 / 华为 vendor frameworks（骁龙机型与 EMUI/MagicOS） |
+ * | `indoor` | 室内定位厂商扩展 |
+ *
+ * 模拟开启时按此白名单过滤 getAllProviders/getProviders 的返回：不在名单内的名字
+ * （绝大多数是 mock 工具注册的 test provider，名字任意、无法枚举）被隐藏，而厂商自有
+ * provider 得以保留——既不破坏依赖它们的 App，也让 provider 列表和真机一致，避免
+ * "列表与原生不符"成为可检测特征。此前这里在 active 时把返回值短路成
+ * `["gps","network","passive"]`，fused 与厂商 provider 全部消失（AUDIT P1-3 的功能回归）。
+ */
+private val STOCK_PROVIDER_NAMES = setOf(
+    android.location.LocationManager.GPS_PROVIDER,
+    android.location.LocationManager.NETWORK_PROVIDER,
+    android.location.LocationManager.PASSIVE_PROVIDER,
+    android.location.LocationManager.FUSED_PROVIDER,
+    "gnss",
+    "nlp",
+    "lbs",
+    "hiflp",
+    "indoor",
+)
+
+/**
  * android.location.LocationManager 层面的伪造：provider 列表清洗、NMEA 监听器注入、
  * requestLocationUpdates/getCurrentLocation/getLastKnownLocation 主动派发假位置。
  */
@@ -217,10 +247,11 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                                                             firstArg.elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
                                                             try {
                                                                 val extras = firstArg.extras ?: android.os.Bundle()
-                                                                val satCount = config.optInt("satellite_count", 20)
+                                                                // 与 GnssStatus 引擎同口径（coerceIn 4~32），used_in_fix 不大于 visible
+                                                                val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                                                                 extras.putInt("satellites", satCount)
                                                                 extras.putInt("satellites_in_view", satCount)
-                                                                extras.putInt("satellites_used_in_fix", satCount.coerceAtLeast(12))
+                                                                extras.putInt("satellites_used_in_fix", satCount)
                                                                 extras.putBoolean("mockLocation", false)
                                                                 firstArg.extras = extras
                                                             } catch (_: Throwable) {}
@@ -252,10 +283,11 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                                                                     loc.elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
                                                                     try {
                                                                         val extras = loc.extras ?: android.os.Bundle()
-                                                                        val satCount = config.optInt("satellite_count", 20)
+                                                                        // 与 GnssStatus 引擎同口径（coerceIn 4~32），used_in_fix 不大于 visible
+                                                                        val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                                                                         extras.putInt("satellites", satCount)
                                                                         extras.putInt("satellites_in_view", satCount)
-                                                                        extras.putInt("satellites_used_in_fix", satCount.coerceAtLeast(12))
+                                                                        extras.putInt("satellites_used_in_fix", satCount)
                                                                         extras.putInt("satellites_visible", satCount)
                                                                         extras.putBoolean("mockLocation", false)
                                                                         loc.extras = extras
@@ -330,10 +362,11 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                             XposedHelpers.callMethod(fakeLoc, "setElapsedRealtimeNanos", android.os.SystemClock.elapsedRealtimeNanos())
                             try {
                                 val extras = android.os.Bundle().apply {
-                                    val satCount = config.optInt("satellite_count", 20)
+                                    // 与 GnssStatus 引擎同口径（coerceIn 4~32），used_in_fix 不大于 visible
+                                    val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                                     putInt("satellites", satCount)
                                     putInt("satellites_in_view", satCount)
-                                    putInt("satellites_used_in_fix", satCount.coerceAtLeast(12))
+                                    putInt("satellites_used_in_fix", satCount)
                                     putInt("satellites_visible", satCount)
                                     putBoolean("mockLocation", false)
                                 }
@@ -450,7 +483,13 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
             XposedHelpers.hookAllMethods(lmClazz, "getAllProviders") { chain, _ ->
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != APP_PACKAGE_NAME) {
-                    return@hookAllMethods listOf("gps", "network", "passive")
+                    val result = chain.proceed(chain.args.toTypedArray())
+                    @Suppress("UNCHECKED_CAST")
+                    val list = result as? List<String> ?: return@hookAllMethods result
+                    val cleaned = list.filter { it in STOCK_PROVIDER_NAMES }.toMutableList()
+                    if (!cleaned.contains(android.location.LocationManager.GPS_PROVIDER))
+                        cleaned.add(android.location.LocationManager.GPS_PROVIDER)
+                    return@hookAllMethods cleaned
                 }
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
@@ -458,7 +497,18 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
             XposedHelpers.hookAllMethods(lmClazz, "getProviders") { chain, _ ->
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != APP_PACKAGE_NAME) {
-                    return@hookAllMethods listOf("gps", "network", "passive")
+                    val result = chain.proceed(chain.args.toTypedArray())
+                    @Suppress("UNCHECKED_CAST")
+                    val list = result as? List<String> ?: return@hookAllMethods result
+                    // getProviders(String, boolean) 重载的第一个参数是 provider 名过滤器，
+                    // 白名单要叠加在它之上，不能像 getAllProviders 那样直接放行全部名单。
+                    val requested = chain.args.firstOrNull() as? String
+                    val cleaned = list.filter {
+                        (it in STOCK_PROVIDER_NAMES) && (requested == null || it == requested)
+                    }.toMutableList()
+                    if (requested == null && !cleaned.contains(android.location.LocationManager.GPS_PROVIDER))
+                        cleaned.add(android.location.LocationManager.GPS_PROVIDER)
+                    return@hookAllMethods cleaned
                 }
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }

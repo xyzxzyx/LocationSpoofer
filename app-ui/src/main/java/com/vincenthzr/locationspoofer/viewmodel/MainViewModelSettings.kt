@@ -8,6 +8,7 @@ import com.vincenthzr.locationspoofer.data.model.RoutePoint
 import com.vincenthzr.locationspoofer.utils.AltitudeModel
 import com.vincenthzr.locationspoofer.data.model.RoutePlanStage
 import com.vincenthzr.locationspoofer.data.model.SimMode
+import com.vincenthzr.locationspoofer.data.motion.MotionController
 import com.vincenthzr.locationspoofer.data.model.AppMapType
 import com.vincenthzr.locationspoofer.data.model.MapEngine
 import com.vincenthzr.locationspoofer.data.model.SearchMode
@@ -50,8 +51,6 @@ internal fun MainViewModel.initialize() {
     viewModelScope.launch(Dispatchers.IO) {
         mergeLegacyRecords()
         locationRepository.recoverAfterBoot(context)
-        // 进程重启后恢复的模拟是定点状态，让运动控制器（悬浮摇杆）接上这个位置
-        motionController.syncFromSpoofingStateIfIdle()
 
         // 模拟中恢复模拟坐标；否则（开启了"停留在上次位置"时）恢复上次选定的位置，不再自动跳到真实位置（issue #68）
         val restoredPosition = when {
@@ -68,11 +67,15 @@ internal fun MainViewModel.initialize() {
         var restoredRouteMode = false
         var restoredSimMode = "STILL"
         var restoredSpeedMs = 0.0
+        var restoredStartTs = 0L
+        var restoredStopAtDestination = false
         if (settingsRepository.isSpoofingActive) {
             locationRepository.currentConfig()?.let { cfg ->
                 restoredRouteMode = cfg.optBoolean("is_route_mode", false)
                 restoredSimMode = cfg.optString("sim_mode", "STILL")
                 restoredSpeedMs = cfg.optDouble("speed_m_s", 0.0)
+                restoredStartTs = cfg.optLong("start_timestamp", 0L)
+                restoredStopAtDestination = cfg.optBoolean("stop_at_destination", false)
                 val arr = cfg.optJSONArray("route_points")
                 if (arr != null && arr.length() >= 2) {
                     restoredRoutePoints = (0 until arr.length()).mapNotNull { i ->
@@ -108,8 +111,20 @@ internal fun MainViewModel.initialize() {
                 checkBetaUpdates = settingsRepository.checkBetaUpdates
             )
         }
-        // 路线会话恢复后让运动控制器接上持久化的路线推进状态（悬浮摇杆/暂停点），否则摇杆不显示
-        if (routeStage == RoutePlanStage.RUNNING) {
+        // 路线会话恢复：不能用 syncFromSpoofingStateIfIdle（它会恢复成"定点在路线起点"，
+        // 与 Hook 侧正在沿路线推进的位置冲突）。正确做法是用持久化的原始 start_timestamp
+        // 调 onRouteStarted——MotionController.traveledAt() 与 Hook 端 RouteEngine 同一公式
+        // （offset + 自 start_timestamp 起按速度行进），首个 tick 后 UI 位置自动对齐 Hook 侧。
+        if (routeStage == RoutePlanStage.RUNNING && restoredStartTs > 0L) {
+            motionController.onRouteStarted(
+                restoredRoutePoints,
+                MotionController.SpeedPreset(restoredSimMode, restoredSpeedMs),
+                restoredStopAtDestination,
+                restoredStartTs,
+                startPaused = false
+            )
+        } else {
+            // 定点恢复：按 SpoofingState 接上位置（原有行为）
             motionController.syncFromSpoofingStateIfIdle()
         }
         if (restoredPosition == null) {

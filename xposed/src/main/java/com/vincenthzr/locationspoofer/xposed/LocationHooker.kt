@@ -18,6 +18,7 @@ package com.vincenthzr.locationspoofer.xposed
 
 import com.vincenthzr.locationspoofer.xposed.utils.*
 import com.vincenthzr.locationspoofer.utils.RouteEngine
+import com.vincenthzr.locationspoofer.vendor.RomFamily
 import com.vincenthzr.locationspoofer.xposed.hooks.*
 import com.vincenthzr.locationspoofer.xposed.hooks.network.*
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry
@@ -374,7 +375,35 @@ class LocationHooker : XposedModule() {
         hookBluetoothLE(classLoader)
         SensorStepHooker.hookSensorStepSimulation(classLoader)
 
+        // 目标进程保活（提升侧）：hook 候选服务的 onCreate，服务一创建即被挂上 FGS。
+        // 启动侧在 system_server 心跳里（tryTargetProcessKeepAlive，uid 1000 无 BG-FGS 限制，
+        // 还能拉活已死进程）。只有系统级白名单里的目标才装 hook：模块加载早于配置广播到达，
+        // 此时 fail-open（config == null 也装）会把提升 hook 装进所有作用域 App——非目标的
+        // 高德 APSService 一旦自行创建就会被强塞前台服务和通知。配置未到时跳过，由
+        // 配置 worker 首次确认目标身份后补装（installKeepAlivePromotionHooksIfTarget）。
+        val cfgForKeepAlive = readConfig()
+        if (cfgForKeepAlive != null &&
+            isKeepAliveTarget(cfgForKeepAlive, currentPackageName)
+        ) {
+            runCatching { TargetProcessKeepAlive.installPromotionHooks(classLoader, currentPackageName) }
+        }
+
         readConfig()
+    }
+
+    /** 配置到达后补装保活提升 hook：仅当会话激活且当前包在 system_hook_packages 白名单里 */
+    internal fun installKeepAlivePromotionHooksIfTarget(config: JSONObject) {
+        if (!config.optBoolean("active", false)) return
+        val pkg = currentPackageName.substringBefore(":")
+        if (pkg == APP_PACKAGE_NAME || pkg.isBlank()) return
+        if (!isKeepAliveTarget(config, pkg)) return
+        val cl = currentClassLoader ?: return
+        runCatching { TargetProcessKeepAlive.installPromotionHooks(cl, pkg) }
+    }
+
+    private fun isKeepAliveTarget(config: JSONObject, pkg: String): Boolean {
+        val arr = config.optJSONArray("system_hook_packages") ?: return false
+        return (0 until arr.length()).any { arr.optString(it) == pkg }
     }
 
     internal fun hookAllMapSdks(cl: ClassLoader) {
@@ -441,15 +470,27 @@ class LocationHooker : XposedModule() {
             }
         }
 
-        if (isSystemServer) {
-            // 只读侦察：把各组件候选类的方法 / 字段列表打进日志，适配新系统时才需要，由配置里的调试开关控制
-            if (earlyCfg?.optBoolean("debug_dump_system_services", false) == true) {
-                deploy("dumpSystemServiceInternals") { dumpSystemServiceInternals(classLoader) }
+        // 只读侦察：把各组件候选类的方法 / 字段列表打进日志，适配新系统时才需要，由配置里的调试开关控制。
+        // 三个系统进程都要覆盖——HyperOS 4.0.5 的蓝牙扫描入口适配就缺 GattService 的方法清单（11-17 实证）
+        if (earlyCfg?.optBoolean("debug_dump_system_services", false) == true) {
+            val dumpProcess = when {
+                isSystemServer -> SystemProcess.SYSTEM_SERVER
+                isPhoneProcess -> SystemProcess.PHONE
+                else -> SystemProcess.BLUETOOTH
             }
+            deploy("dumpSystemServiceInternals") { dumpSystemServiceInternals(classLoader, dumpProcess) }
+        }
+
+        if (isSystemServer) {
             deploy("hookSystemLocationService") { hookSystemLocationService(classLoader) }
             // 系统级 GNSS 卫星派发重写：Oplus 卫星面板等 uid=1000 内部组件与未勾选
             // App 的星历从 GnssStatusListenerHelper/GnssManagerService 扇出点整批重写
             deploy("hookSystemGnssSvStatus") { hookGnssSvStatusDispatch(classLoader) }
+            // MIUI/HyperOS 模糊定位改写（失效版本抢救移植）：真实位置经 MiuiBlurLocationManager
+            // 单独发给特定 App，绕开常规改写点；只在小米系 ROM 上部署，其余机型不查找
+            if (VendorRegistry.active.family == RomFamily.HYPEROS_MIUI) {
+                deploy("hookMiuiBlurLocation") { hookMiuiBlurLocation(classLoader) }
+            }
             deploy("hookSystemWifiService") { hookSystemWifiService(classLoader) }
             deploy("hookSystemConnectivityService") { hookSystemConnectivityService(classLoader) }
             deploy("hookSystemTelephonyRegistry") { hookSystemTelephonyRegistry(classLoader) }
@@ -486,14 +527,17 @@ class LocationHooker : XposedModule() {
      * 这里只用反射枚举候选类的方法名/字段名打进日志，不拦截、不修改任何返回值，
      * 单个类枚举失败也只是记一条日志，不会影响 system_server 本身的运行。
      */
-    internal fun dumpSystemServiceInternals(classLoader: ClassLoader) {
-        // 各组件的候选类名（含当前适配器给出的定制候选），再加上两个只用于排查的 GNSS 内部类
+    internal fun dumpSystemServiceInternals(classLoader: ClassLoader, dumpProcess: SystemProcess) {
+        // 当前进程的各组件候选类名（含当前适配器给出的定制候选）；system_server 额外补两个
+        // 只用于排查的 GNSS 内部类。phone/bluetooth 进程各自的组件也会转储——
+        // HyperOS 的蓝牙扫描入口不在 AOSP 已知方法名里，靠这份清单适配
         val candidateClassNames = SystemComponent.entries
-            .filter { it.process == SystemProcess.SYSTEM_SERVER }
-            .flatMap { VendorRegistry.classCandidates(it) } + listOf(
-            "com.android.server.location.gnss.GnssLocationProvider",
-            "com.android.server.location.gnss.GnssManagerService",
-        )
+            .filter { it.process == dumpProcess }
+            .flatMap { VendorRegistry.classCandidates(it) } +
+            if (dumpProcess == SystemProcess.SYSTEM_SERVER) listOf(
+                "com.android.server.location.gnss.GnssLocationProvider",
+                "com.android.server.location.gnss.GnssManagerService",
+            ) else emptyList()
         for (className in candidateClassNames) {
             try {
                 val clazz = classLoader.loadClass(className)
@@ -504,6 +548,19 @@ class LocationHooker : XposedModule() {
                         "  methods(${methodNames.size})=${methodNames.joinToString(",")}\n" +
                         "  fields(${fieldInfo.size})=${fieldInfo.joinToString(",")}"
                 )
+                // 蓝牙扫描入口适配需要签名形态（哪个方法带 IScannerCallback 参数），方法名清单不够用
+                if (dumpProcess == SystemProcess.BLUETOOTH) {
+                    val scanEntries = clazz.declaredMethods
+                        .filter { m ->
+                            m.parameterTypes.any { p ->
+                                p.name == "android.bluetooth.le.IScannerCallback" || p.name.endsWith(".IScannerCallback")
+                            }
+                        }
+                        .joinToString("\n    ") { "${it.name}(${it.parameterTypes.joinToString(",") { p -> p.name }})" }
+                    if (scanEntries.isNotEmpty()) {
+                        XposedBridge.log("[LocationSpoofer][SysDump] SCAN_ENTRIES of $className:\n    $scanEntries")
+                    }
+                }
             } catch (e: ClassNotFoundException) {
                 XposedBridge.log("[LocationSpoofer][SysDump] not found: $className")
             } catch (e: Throwable) {
@@ -629,6 +686,15 @@ class LocationHooker : XposedModule() {
                                     try { hookSystemBluetoothService(currentClassLoader!!) } catch (t: Throwable) { XposedBridge.log("[SysBle] Poller hookSystemBluetoothService error: $t") }
                                 }
 
+                                // 模拟停止后撤回目标进程的保活前台服务，不长期替目标 App 占用前台态
+                                if (newConfig != null && !newConfig.optBoolean("active", false) && TargetProcessKeepAlive.hasPromotedService) {
+                                    val app = runCatching {
+                                        Class.forName("android.app.ActivityThread").getDeclaredMethod("currentApplication")
+                                            .invoke(null) as? android.app.Application
+                                    }.getOrNull()
+                                    if (app != null) TargetProcessKeepAlive.teardown(app)
+                                }
+
                                 if (newConfig != null && newConfig.optBoolean("active", false)) {
                                     val currentLat = newConfig.optDouble("lat", 0.0)
                                     val currentLng = newConfig.optDouble("lng", 0.0)
@@ -645,16 +711,28 @@ class LocationHooker : XposedModule() {
                                     cachedCountry = newConfig.optString("country", "")
                                     cachedPoiName = newConfig.optString("poiName", "")
 
-                                    val timeNow = System.currentTimeMillis()
+                                    // 会话锚定后的"有效当前时刻"：与系统侧心跳（getCurrentSpoofedMotion）
+                                    // 和海拔（realisticAltitude(config, effectiveSessionNow)）同一时间基。
+                                    // 此前 App 进程的 motion 用裸墙钟、海拔/系统侧用锚定时刻，路线模式
+                                    // 起步阶段两通道相差发布延迟 × 速度（1~2.4m），叠加双投递即出现
+                                    // 6~10 m/s 瞬时速度尖峰导致路线校验标红
+                                    val timeNow = effectiveSessionNow(newConfig)
                                     val elapsedNanos = android.os.SystemClock.elapsedRealtimeNanos()
                                     val motion = RouteEngine.calculateCurrentPosition(newConfig, timeNow)
                                     lastSpoofedLat = motion.lat
                                     lastSpoofedLng = motion.lng
 
-                                    // 系统级步频兜底：把当前运动速度（门控）与配置推给 native 引擎
+                                    // 系统级步频兜底：把当前运动速度（门控）与配置推给 native 引擎。
+                                    // 首次安装在 system_server 最早期执行，此时 SensorService/
+                                    // libsensorservice.so 往往尚未就绪，未装上就随配置轮询重试
+                                    // （onSystemServerReady 幂等，内部 5 秒退避）
                                     if (isSystemServerProcess) {
+                                        SystemAccelHooker.ensureInstalled(newConfig)
                                         SystemAccelHooker.onMotionTick(motion.speed, newConfig)
                                     }
+
+                                    // 配置到达后补装保活提升 hook（模块加载时配置未到而跳过的目标进程）
+                                    installKeepAlivePromotionHooksIfTarget(newConfig)
 
                                     val basePkg = currentPackageName.substringBefore(":")
                                     if (basePkg == APP_PACKAGE_NAME) {
@@ -668,9 +746,18 @@ class LocationHooker : XposedModule() {
                                     // 100~250ms，目标 App 算相邻两次回调的瞬时速度得到 6~10 m/s 尖峰，
                                     // 路线段被校验标红。被系统覆盖的分支跳过，仅保留系统不覆盖的
                                     // fused（GMS 定位回调不走 LocationManagerService）与步频注入。
-                                    val sysCovered = newConfig.optJSONArray("system_hook_packages")?.let { arr ->
+                                    // 系统侧已覆盖的 App 进程跳过直接推送（双投递会产生 ~1.5m 坐标差 +
+                                    // 100~250ms 时间差，目标 App 算相邻回调瞬时速度得 6~10 m/s 尖峰）。
+                                    // 覆盖判定必须与 SystemHookUtils.isTargetCaller 同口径：
+                                    // - 白名单模式：目标在 system_hook_packages 里；
+                                    // - 全局模式：所有非豁免的 uid>=10000 调用方都被系统侧 hook 覆盖，
+                                    //   豁免包系统侧不碰，仍需 App 进程内推送。
+                                    val isGlobalMode = newConfig.optBoolean("system_hook_global_mode", false)
+                                    val inWhitelist = newConfig.optJSONArray("system_hook_packages")?.let { arr ->
                                         (0 until arr.length()).any { arr.optString(it) == basePkg }
                                     } ?: false
+                                    val isExemptPkg = SystemHookUtils.EXEMPT_PACKAGES.contains(basePkg)
+                                    val sysCovered = inWhitelist || (isGlobalMode && !isExemptPkg)
 
                                     val cl = currentClassLoader
                                     val nCount = capturedLocationListeners.size
@@ -698,8 +785,6 @@ class LocationHooker : XposedModule() {
 
                                     val dispatchBlock = Runnable {
                                         if (configWorker !== workerThread) return@Runnable
-                                        // [INSTR-TEMP] App 进程 dispatchBlock 投递探针：与 system_server 心跳同秒投递对比
-                                        XposedBridge.log("[DispatchProbe] tick n=$nCount f=$fCount a=$aCount b=$bCount t=$tCount lat=$pushLat lng=$pushLng time=$timeNow")
                                         // 1. Android Native LocationListener & Consumer
                                         if (nCount > 0 && cl != null && !sysCovered) {
                                             val listenersToNotify = capturedLocationListeners.toList()
@@ -728,10 +813,11 @@ class LocationHooker : XposedModule() {
                                                     )
                                                     try {
                                                         val extras = android.os.Bundle().apply {
-                                                            val satCount = newConfig.optInt("satellite_count", 20)
+                                                            // 与 GnssStatus 引擎同口径（coerceIn 4~32），used_in_fix 不大于 visible
+                                                            val satCount = newConfig.optInt("satellite_count", 20).coerceIn(4, 32)
                                                             putInt("satellites", satCount)
                                                             putInt("satellites_in_view", satCount)
-                                                            putInt("satellites_used_in_fix", satCount.coerceAtLeast(12))
+                                                            putInt("satellites_used_in_fix", satCount)
                                                             putInt("satellites_visible", satCount)
                                                             putBoolean("mockLocation", false)
                                                         }
@@ -884,16 +970,17 @@ class LocationHooker : XposedModule() {
                                                         timeNow
                                                     )
                                                     try {
-                                                        XposedHelpers.callMethod(mockAMapLoc, "setSatellites", newConfig.optInt("satellite_count", 20))
+                                                        XposedHelpers.callMethod(mockAMapLoc, "setSatellites", newConfig.optInt("satellite_count", 20).coerceIn(4, 32))
                                                         XposedHelpers.callMethod(mockAMapLoc, "setGpsAccuracyStatus", 1)
                                                         XposedHelpers.callMethod(mockAMapLoc, "setLocationType", 1)
                                                     } catch (_: Throwable) {}
                                                     try {
                                                         val extras = android.os.Bundle().apply {
-                                                            val satCount = newConfig.optInt("satellite_count", 20)
+                                                            // 与 GnssStatus 引擎同口径（coerceIn 4~32），used_in_fix 不大于 visible
+                                                            val satCount = newConfig.optInt("satellite_count", 20).coerceIn(4, 32)
                                                             putInt("satellites", satCount)
                                                             putInt("satellites_in_view", satCount)
-                                                            putInt("satellites_used_in_fix", satCount.coerceAtLeast(12))
+                                                            putInt("satellites_used_in_fix", satCount)
                                                             putInt("satellites_visible", satCount)
                                                             putBoolean("mockLocation", false)
                                                         }

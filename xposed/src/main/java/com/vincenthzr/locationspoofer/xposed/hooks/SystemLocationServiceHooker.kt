@@ -19,10 +19,13 @@ package com.vincenthzr.locationspoofer.xposed.hooks
 import android.location.LocationManager
 import android.os.IBinder
 import android.os.IInterface
+import com.vincenthzr.locationspoofer.APP_PACKAGE_NAME
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
+import com.vincenthzr.locationspoofer.xposed.diagnostics.HookStatus
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemComponent
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemClassLocator
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.VendorRegistry
+import com.vincenthzr.locationspoofer.vendor.RomFamily
 import com.vincenthzr.locationspoofer.xposed.utils.*
 import com.vincenthzr.locationspoofer.utils.SpoofedMotion
 import com.vincenthzr.locationspoofer.utils.RouteEngine
@@ -114,13 +117,13 @@ private var isHeartbeatTimerStarted = false
 /** Flatten module-defined registrations into bootstrap arrays before handing them to new code. */
 internal fun saveSystemLocationReloadState(): Array<Any> = arrayOf(
     activeListenerBinders.mapTo(java.util.ArrayList()) { (binder, info) ->
-        arrayOf<Any>(binder, info.listener, info.packageName, info.provider, info.registeredTime, info.uid)
+        arrayOf<Any>(binder, info.listener, info.packageName, info.provider, info.registeredTime, info.uid, info.pid)
     },
     activeGnssStatusBinders.mapTo(java.util.ArrayList()) { (binder, info) ->
-        arrayOf<Any>(binder, info.listener, info.packageName, info.registeredTime, info.uid)
+        arrayOf<Any>(binder, info.listener, info.packageName, info.registeredTime, info.uid, info.pid)
     },
     activeGnssNmeaBinders.mapTo(java.util.ArrayList()) { (binder, info) ->
-        arrayOf<Any>(binder, info.listener, info.packageName, info.registeredTime, info.uid)
+        arrayOf<Any>(binder, info.listener, info.packageName, info.registeredTime, info.uid, info.pid)
     },
     activeCallbackBinders.mapTo(java.util.ArrayList()) { (binder, info) ->
         arrayOf<Any>(binder, info.callback, info.packageName, info.registeredTime, info.uid)
@@ -147,7 +150,10 @@ internal fun LocationHooker.restoreSystemLocationReloadState(value: Any?) {
         val binder = row[0] as IBinder
         if (!binder.isBinderAlive) return@forEach
         val listener = row[1]!!
-        activeListenerBinders[binder] = ListenerRegistrationInfo(listener, row[2] as String, row[3] as String, row[4] as Long, row.getOrNull(5) as? Int ?: -1)
+        activeListenerBinders[binder] = ListenerRegistrationInfo(
+            listener, row[2] as String, row[3] as String, row[4] as Long,
+            row.getOrNull(5) as? Int ?: -1, row.getOrNull(6) as? Int ?: -1
+        )
         spoofedListenerInstances.add(listener)
         ensureCallbackHooked(listener, "onLocationChanged")
         runCatching { ModuleBinderDeaths.watch(binder) { activeListenerBinders.remove(binder) } }
@@ -155,13 +161,19 @@ internal fun LocationHooker.restoreSystemLocationReloadState(value: Any?) {
     rows(1).forEach { row ->
         val binder = row[0] as IBinder
         if (!binder.isBinderAlive) return@forEach
-        activeGnssStatusBinders[binder] = GnssStatusRegistrationInfo(row[1]!!, row[2] as String, row[3] as Long, row.getOrNull(4) as? Int ?: -1)
+        activeGnssStatusBinders[binder] = GnssStatusRegistrationInfo(
+            row[1]!!, row[2] as String, row[3] as Long,
+            row.getOrNull(4) as? Int ?: -1, row.getOrNull(5) as? Int ?: -1
+        )
         runCatching { ModuleBinderDeaths.watch(binder) { activeGnssStatusBinders.remove(binder) } }
     }
     rows(2).forEach { row ->
         val binder = row[0] as IBinder
         if (!binder.isBinderAlive) return@forEach
-        activeGnssNmeaBinders[binder] = GnssNmeaRegistrationInfo(row[1]!!, row[2] as String, row[3] as Long, row.getOrNull(4) as? Int ?: -1)
+        activeGnssNmeaBinders[binder] = GnssNmeaRegistrationInfo(
+            row[1]!!, row[2] as String, row[3] as Long,
+            row.getOrNull(4) as? Int ?: -1, row.getOrNull(5) as? Int ?: -1
+        )
         runCatching { ModuleBinderDeaths.watch(binder) { activeGnssNmeaBinders.remove(binder) } }
     }
     rows(3).forEach { row ->
@@ -426,6 +438,26 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                     injectGnssFixIntoSystem(classLoader)
                 } catch (_: Throwable) {}
 
+                // 0.5 目标进程保活（必须在"无监听器就 return"之前：目标被杀时监听器恰好全空，
+                // 这正是需要拉活的时刻）。system_context 作为调用方不受 BG-FGS 启动限制。
+                try {
+                    val config0 = readConfig()
+                    if (config0 != null && config0.optBoolean("active", false)) {
+                        tryTargetProcessKeepAlive(config0)
+                    } else {
+                        // 会话停止：清空保活状态。此前清理分支写在 tryTargetProcessKeepAlive
+                        // 内部、而该函数只在 active=true 时被调用——死代码，跨会话残留的
+                        // keepAliveStarted 会让第二次会话不再提升，keepAliveLastPid 残留会因
+                        // PID 复用把死进程误判为存活
+                        keepAliveAttempts.clear()
+                        keepAliveStarted.clear()
+                        keepAliveLastPid.clear()
+                        keepAlivePullAt.clear()
+                        keepAliveStrikes.clear()
+                        keepAliveDisabled.clear()
+                    }
+                } catch (_: Throwable) {}
+
                 if (activeListenerBinders.isEmpty() && activeGnssStatusBinders.isEmpty() && activeGnssNmeaBinders.isEmpty()) return
                 val config = readConfig() ?: return
                 if (!config.optBoolean("active", false)) return
@@ -555,11 +587,11 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                     }
                 }
 
-                // 本轮投递的总等待上限：正常情况几毫秒就完成；某个目标被冻结卡住时最多等 150ms
-                // 就放行下一 tick，卡住的投递留在池里自生自灭，不再拖慢全局节奏。
-                if (pending > 0) {
-                    deliveryDone.await_(pending, 150)
-                }
+                    // 本轮投递的总等待上限：正常情况几毫秒就完成；某个目标被冻结卡住时最多等 150ms
+                    // 就放行下一 tick，卡住的投递留在池里自生自灭，不再拖慢全局节奏。
+                    if (pending > 0) {
+                        deliveryDone.awaitOrTimeout(150)
+                    }
             } catch (_: Throwable) {}
         }
     // 400ms（2.5Hz）：位置标记每秒刷新 2~3 次，配合 LocationJitter 的高频不规律分量呈现
@@ -589,13 +621,111 @@ private fun heartbeatDeliveryPool(): java.util.concurrent.ThreadPoolExecutor {
     }
 }
 
-/** 语义化封装：等待 pending 个投递完成，超过 timeoutMs 只放行不取消（卡住的任务最终会自己结束或被丢弃） */
-private fun java.util.concurrent.CountDownLatch.await_(pendingCount: Int, timeoutMs: Long) {
-    val deadline = System.currentTimeMillis() + timeoutMs
-    var remaining = pendingCount
-    while (remaining > 0 && System.currentTimeMillis() < deadline) {
-        remaining = if (await(50, java.util.concurrent.TimeUnit.MILLISECONDS)) 0 else remaining - 1
+// ---- 目标进程保活（system_server 侧启动方，见 TargetProcessKeepAlive 的说明） ----
+
+/** uid -> 上次启动尝试的墙钟；会话停止时清空 */
+private val keepAliveAttempts = ConcurrentHashMap<Int, Long>()
+/** uid -> 本会话已成功启动过 FGS（进程存活期间不再重复启动） */
+private val keepAliveStarted = ConcurrentHashMap.newKeySet<Int>()
+/** uid -> 上次已知存活 pid（用于检测"监听器全没了=进程死了"） */
+private val keepAliveLastPid = ConcurrentHashMap<Int, Int>()
+/** uid -> 最近一次成功拉活的墙钟（用于"拉活后很快又死"的熔断判定） */
+private val keepAlivePullAt = ConcurrentHashMap<Int, Long>()
+/** uid -> 拉活后 30 秒内进程再次消失的次数 */
+private val keepAliveStrikes = ConcurrentHashMap<Int, Int>()
+/** uid -> 熔断停用（目标两次拉活都活不过 30 秒：大概率未加入模块作用域，继续拉只会崩溃循环） */
+private val keepAliveDisabled = ConcurrentHashMap.newKeySet<Int>()
+
+private var systemContextRef: android.content.Context? = null
+
+private fun keepAliveSystemContext(): android.content.Context? {
+    systemContextRef?.let { return it }
+    return runCatching {
+        val at = Class.forName("android.app.ActivityThread")
+        val current = at.getDeclaredMethod("currentActivityThread").invoke(null) ?: return null
+        val ctx = at.javaClass.getMethod("getSystemContext").invoke(current) as? android.content.Context
+        systemContextRef = ctx
+        ctx
+    }.getOrNull()
+}
+
+/**
+ * 模拟进行中时保证白名单目标的进程持有前台服务：
+ * 1) 目标存活且尚未启动过 → system_context.startForegroundService 提升一次；
+ * 2) 目标进程死了（监听器全空）→ 每 10 秒重试启动，把进程无 UI 冷启动拉活，
+ *    Hook 端的 onCreate 提升 hook 会立刻把它挂上 FGS；
+ * 3) 会话停止 → 清空标记（configWorker 的 teardown 负责停服务）。
+ *
+ * 熔断：目标 App 未加入 LSPosed 作用域时，提升 hook 不存在，startForegroundService 的
+ * "5 秒内必须调 startForeground"义务无人履行，进程会被系统崩溃回收并陷入拉活循环。
+ * 拉活后 30 秒内进程再次消失累计 2 次即对本会话停用该目标的保活。
+ */
+private fun LocationHooker.tryTargetProcessKeepAlive(config: JSONObject) {
+    val ctx = keepAliveSystemContext() ?: return
+    val pm = ctx.packageManager
+    val targets = config.optJSONArray("system_hook_packages") ?: return
+    val now = System.currentTimeMillis()
+
+    for (i in 0 until targets.length()) {
+        val pkg = targets.optString(i, null) ?: continue
+        if (pkg == APP_PACKAGE_NAME || pkg.isBlank()) continue
+        val uid = runCatching { pm.getPackageUid(pkg, 0) }.getOrNull() ?: continue
+        if (uid <= 1000) continue
+        if (keepAliveDisabled.contains(uid)) continue
+
+        // 进程存活判定：还有该包的活跃监听器，或上次已知 pid 的 /proc 条目还在
+        val hasListeners = activeListenerBinders.values.any {
+            it.packageName.substringBefore(":") == pkg || it.uid == uid
+        }
+        val lastPid = keepAliveLastPid[uid] ?: -1
+        val procAlive = hasListeners ||
+            (lastPid > 0 && runCatching { java.io.File("/proc/$lastPid").exists() }.getOrDefault(false))
+        if (procAlive) {
+            keepAliveLastPid[uid] = activeListenerBinders.values.firstOrNull { it.uid == uid }?.pid ?: lastPid
+            keepAlivePullAt.remove(uid)
+        } else {
+            // 上次拉活后进程又消失了：记一次 strike
+            val pullAt = keepAlivePullAt.remove(uid)
+            if (pullAt != null && now - pullAt < 30_000L) {
+                val strikes = (keepAliveStrikes[uid] ?: 0) + 1
+                keepAliveStrikes[uid] = strikes
+                if (strikes >= 2) {
+                    keepAliveDisabled.add(uid)
+                    logLoc("[KeepAlive] $pkg died twice within 30s of pull — " +
+                        "likely not in LSPosed scope; keep-alive disabled for it this session")
+                    continue
+                }
+            }
+        }
+
+        // 存活：会话内只提升一次；已死：重复拉活。两条路径共用 10 秒退避，
+        // 启动失败（pickService 缺候选 / startForegroundService 被拒）不会每个
+        // 400ms 心跳节拍都重试
+        if (keepAliveStarted.contains(uid)) continue
+        val last = keepAliveAttempts[uid] ?: 0L
+        if (now - last < 10_000L) continue
+        keepAliveAttempts[uid] = now
+
+        val cn = TargetProcessKeepAlive.pickService(pm, pkg, preferNonLocation = true) ?: continue
+        val intent = android.content.Intent().setComponent(cn)
+            // App 侧 TargetProcessKeepAlive 靠这个 action 区分"保活拉起"与"目标自身启动"，
+            // 前者提升失败要 stopSelf 清 5 秒义务，后者绝不能替目标停服务
+            .setAction(TargetProcessKeepAlive.ACTION_KEEPALIVE_START)
+        val ok = runCatching { ctx.startForegroundService(intent) }.isSuccess
+        if (ok) {
+            // 启动成功才标记"已提升"：此前在 pickService 之前就标记，候选缺失时
+            // 本会话永远不会再尝试
+            keepAliveStarted.add(uid)
+            if (!procAlive) keepAlivePullAt[uid] = now
+        }
+        logLoc("[KeepAlive] system start FGS for $pkg (${cn.className}): ${if (ok) "ok" else "failed"}")
     }
+}
+
+/** 语义化封装：等待本轮投递全部完成（任一完成即放行），超过 timeoutMs 直接放行下一 tick。
+ *  卡住的投递任务留在池里自生自灭（受 2 秒帧龄上限约束），不取消、不堆积。 */
+private fun java.util.concurrent.CountDownLatch.awaitOrTimeout(timeoutMs: Long) {
+    await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
 }
 
 /** 向 IGnssStatusListener 代理对象主动反射调用 onSvStatusChanged，支持 Android 11+ (GnssStatus) 与 Android 7~10 */
@@ -790,45 +920,65 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
     startSystemLocationHeartbeat(classLoader)
 
     // =========================================================================
-    // 1. getLastLocation：同步返回，命中目标应用直接替换为伪造 Location
+    // 1. getLastLocation：同步返回，命中目标应用直接替换为伪造 Location。
+    //    提取成局部函数：EMUI/MagicOS 的 HwLocationManagerService 覆盖点（§1b）需要
+    //    在第二个类上挂同一套替换逻辑。
     // =========================================================================
-    try {
-        XposedHelpers.hookAllMethods(serviceClazz, "getLastLocation") { chain, _ ->
-            locationManagerServiceInstance = chain.thisObject
-            val config = readConfig() ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
-            val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
-            val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
-            val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)
+    fun hookGetLastLocationOn(target: Class<*>) {
+        try {
+            XposedHelpers.hookAllMethods(target, "getLastLocation") { chain, _ ->
+                locationManagerServiceInstance = chain.thisObject
+                val config = readConfig() ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
+                val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
+                val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)
 
-            if (!isTarget) {
+                if (!isTarget) {
+                    return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                }
+
+                val motion = getCurrentSpoofedMotion("WGS-84", explicitPkg)
+                    ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+
+                val provider = SystemHookUtils.extractProvider(chain.args)
+
+                val fakeLoc = SystemHookUtils.buildFakeLocation(
+                    classLoader,
+                    provider,
+                    motion,
+                    RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
+                    getJitteredAccuracy()
+                )
+
+                if (fakeLoc != null) {
+                    logLoc(
+                        "[SysHook] Injected fake location for ${explicitPkg ?: "caller"} (getLastLocation): lat=${motion.lat}, lng=${motion.lng}, provider=$provider"
+                    )
+                    return@hookAllMethods fakeLoc
+                }
+
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
-
-            val motion = getCurrentSpoofedMotion("WGS-84", explicitPkg)
-                ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
-
-            val provider = SystemHookUtils.extractProvider(chain.args)
-
-            val fakeLoc = SystemHookUtils.buildFakeLocation(
-                classLoader,
-                provider,
-                motion,
-                RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
-                getJitteredAccuracy()
-            )
-
-            if (fakeLoc != null) {
-                logLoc(
-                    "[SysHook] Injected fake location for ${explicitPkg ?: "caller"} (getLastLocation): lat=${motion.lat}, lng=${motion.lng}, provider=$provider"
-                )
-                return@hookAllMethods fakeLoc
-            }
-
-            return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            logLoc("[SysHook] ${target.simpleName}.getLastLocation hooked")
+        } catch (e: Throwable) {
+            logLoc("[SysHook] hook getLastLocation failed on ${target.name}: $e")
         }
-        logLoc("[SysHook] LocationManagerService.getLastLocation hooked")
-    } catch (e: Throwable) {
-        logLoc("[SysHook] hook getLastLocation failed: $e")
+    }
+    hookGetLastLocationOn(serviceClazz)
+
+    // =========================================================================
+    // 1b. 华为 EMUI / MagicOS 的 HwLocationManagerService 附加投放点（失效版本抢救移植）：
+    //     EMUI 把 getLastLocation 覆盖进 system_server 的自有子类，只 hook AOSP 基类会漏掉
+    //     子类 override 的调用（anydoor 在华为 EMUI 9 / Android 9 真机上以"基类+子类双目标"
+    //     hook getLastLocation 实测通过）。候选仅由 MagicOsVendor 提供，非华为机型 locate
+    //     不到、静默跳过，不产生日志噪音。
+    // =========================================================================
+    if (VendorRegistry.active.family == RomFamily.MAGICOS_EMUI) {
+        val hwOverrideClazz = SystemClassLocator.locate(SystemComponent.HW_LOCATION_MANAGER_OVERRIDE, classLoader)
+        if (hwOverrideClazz != null && hwOverrideClazz != serviceClazz) {
+            logLoc("[SysHook] HwLocationManagerService override found: ${hwOverrideClazz.name}")
+            hookGetLastLocationOn(hwOverrideClazz)
+        }
     }
 
     // =========================================================================
@@ -1829,16 +1979,16 @@ private fun LocationHooker.suppressCallbackMethods(callback: Any, packageName: S
 private val gnssSvRewriteLogged = java.util.concurrent.atomic.AtomicBoolean(false)
 
 internal fun LocationHooker.hookGnssSvStatusDispatch(classLoader: ClassLoader) {
-    // 走统一查找器：候选类可能在非默认 ClassLoader 里，且查找结果要进 HookStatus
-    // （此前直连 findClassIfExists 导致 status 页 GNSS_STATUS_DISPATCH 永远 searched=false）
-    val dispatchClazz = SystemClassLocator.locate(
+    // locate() 只用于状态侦察（此前直连 findClassIfExists 导致 status 页 GNSS_STATUS_DISPATCH
+    // 永远 searched=false）。实际 hook 必须遍历全部候选——locate() 命中的第一个类未必有
+    // onSvStatusChanged（ColorOS 16：GnssManagerService 存在但扇出下沉在 GnssStatusProvider），
+    // 不能用它收窄候选列表。
+    SystemClassLocator.locate(
         SystemComponent.GNSS_STATUS_DISPATCH,
         classLoader,
-        serviceNames = listOf("location", "gnss"),
-        deepScan = true
+        serviceNames = listOf("location", "gnss")
     )
-    val candidates = dispatchClazz?.let { listOf(it.name) }
-        ?: VendorRegistry.classCandidates(SystemComponent.GNSS_STATUS_DISPATCH)
+    val candidates = VendorRegistry.classCandidates(SystemComponent.GNSS_STATUS_DISPATCH)
     var hookedMethods = 0
     for (name in candidates) {
         val clazz = XposedHelpers.findClassIfExists(name, classLoader) ?: continue
@@ -1904,14 +2054,146 @@ internal fun LocationHooker.hookGnssSvStatusDispatch(classLoader: ClassLoader) {
     if (hookedMethods > 0) {
         logLoc("[SysLoc] hookGnssSvStatusDispatch done: hookedMethods=$hookedMethods")
     } else {
-        logLoc("[SysLoc] hookGnssSvStatusDispatch: no onSvStatusChanged found in ${candidates.joinToString()}")
+        // API 33+ ROM（ColorOS 16 / Android 16 真机验证）：GnssManagerService 存在但没有
+        // onSvStatusChanged——扇出下沉到它持有的 GnssStatusProvider / GnssListenerMultiplexer
+        // 实例里（services.jar 字符串证据：mGnssStatusProvider / GnssListenerMultiplexer）。
+        // 从已找到的服务实例的字段里挖出这些对象，直接 hook 它们的方法。
+        val dug = digAndHookSvDispatchInstances(classLoader, candidates)
+        if (dug > 0) {
+            logLoc("[SysLoc] hookGnssSvStatusDispatch done via instance fields: hooked=$dug")
+        } else {
+            logLoc("[SysLoc] hookGnssSvStatusDispatch: no onSvStatusChanged found in ${candidates.joinToString()}")
+        }
     }
 }
 
-/** 从打包的 svidWithFlags 派生星座类型数组（API 30+: constellation 在 bits[11:8]） */
+/**
+ * 从候选服务类的实例字段中挖出 GNSS 状态扇出对象（GnssStatusProvider / GnssListenerMultiplexer /
+ * 名字含 GnssStatus 且持有 multiplexer/listener 集合的内部对象），hook 它们的 onSvStatusChanged。
+ */
+private fun LocationHooker.digAndHookSvDispatchInstances(classLoader: ClassLoader, candidates: List<String>): Int {
+    var hooked = 0
+    val wanted = candidates.toSet()
+    val instances = ArrayList<Any>()
+    // 服务实例来源 1：LocalServices。GnssManagerService 的注册键不确定是候选类本身还是
+    // 某个包装类，所以精确匹配候选名之外，凡类名含 gnss 的本地服务也一并挖。
+    runCatching {
+        val lsClass = XposedHelpers.findClassIfExists("com.android.server.LocalServices", classLoader)
+        val map = lsClass?.let { XposedHelpers.getStaticObjectField(it, "sLocalServiceObjects") as? Map<*, *> }
+        map?.entries?.forEach { entry ->
+            val keyClass = entry.key as? Class<*>
+            val svc = entry.value ?: return@forEach
+            val kn = keyClass?.name ?: ""
+            if (kn in wanted || kn.contains("gnss", ignoreCase = true) ||
+                svc.javaClass.name in wanted || svc.javaClass.name.contains("gnss", ignoreCase = true)
+            ) instances.add(svc)
+        }
+    }
+    // 服务实例来源 2：ServiceManager 里已注册的 location/gnss 服务对象。HyperOS 4.0.5 真机
+    // dump 实证 GnssManagerService superclass=Object、由 LocationManagerService 的
+    // mGnssManagerService 字段持有，不在 LocalServices——dig 从这里进入也能沿字段链
+    // （mGnssManagerService → mGnssStatusProvider）挖到真正的扇出对象
+    runCatching {
+        val smClass = XposedHelpers.findClassIfExists("android.os.ServiceManager", classLoader)
+        val cache = smClass?.let { XposedHelpers.getStaticObjectField(it, "sCache") as? Map<*, *> }
+        cache?.forEach { (name, svc) ->
+            if (name == "location" || name == "gnss") svc?.let { instances.add(it) }
+        }
+    }
+    if (instances.isEmpty()) return 0
+
+    val visited = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Any, Boolean>())
+    fun dig(obj: Any?, depth: Int) {
+            if (obj == null || depth > 3 || !visited.add(obj)) return
+            val cl = obj.javaClass
+            // 1) 对象自身有 onSvStatusChanged → hook
+            try {
+                val has = cl.declaredMethods.any { it.name == "onSvStatusChanged" }
+                if (has && hookedCallbackClasses.putIfAbsent(cl, true) == null) {
+                    XposedHelpers.hookAllMethods(cl, "onSvStatusChanged") { chain, _ ->
+                        rewriteSvStatusDispatchArgs(chain, cl.simpleName)
+                    }
+                    // 挖出来的派发类不在候选名单里，登记到组件名下，状态页才能显示已挂载方法
+                    HookStatus.linkClassToComponent(SystemComponent.GNSS_STATUS_DISPATCH, cl.name)
+                    hooked++
+                    logLoc("[SysLoc] SvStatus dispatch hooked (dug): ${cl.name}.onSvStatusChanged")
+                }
+            } catch (_: Throwable) {}
+            // 2) 递归挖 GNSS 相关字段
+            try {
+                for (f in cl.declaredFields) {
+                    val fn = f.name
+                    val isGnssField = fn.contains("GnssStatus") || fn.contains("GnssListener") ||
+                            fn.contains("SvStatus") || (fn.startsWith("mGnss") && !fn.contains("Native"))
+                    if (!isGnssField) continue
+                    f.isAccessible = true
+                    val v = f.get(obj) ?: continue
+                    if (v.javaClass.isPrimitive) continue
+                    if (v is Collection<*>) {
+                        for (e in v) dig(e, depth + 1)
+                    } else if (v.javaClass.name.startsWith("com.android.server.location")) {
+                        dig(v, depth + 1)
+                    }
+                }
+            } catch (_: Throwable) {}
+    }
+    for (svc in instances) dig(svc, 0)
+    return hooked
+}
+
+/** SvStatus 扇出参数整批重写（从 hookGnssSvStatusDispatch 的内联逻辑抽出复用） */
+private fun LocationHooker.rewriteSvStatusDispatchArgs(chain: io.github.libxposed.api.XposedInterface.Chain, tag: String): Any? {
+    val config = readConfig()
+    if (config == null || !config.optBoolean("active", false)) {
+        return chain.proceed(chain.args.toTypedArray())
+    }
+    return try {
+        val satCount = config.optInt("satellite_count", 20)
+        val enableJitter = config.optBoolean("enable_jitter", true)
+        val sv = GnssFastMockEngine.buildLegacySvArrays(satCount, enableJitter)
+        val outArgs = chain.args.toTypedArray()
+        var floatIdx = 0
+        var intIdx = 0
+        var firstIntIdx = -1
+        val floatArrays = arrayOf(
+            sv.cn0DbHz, sv.elevations, sv.azimuths,
+            sv.carrierFrequencies, sv.basebandCn0DbHz
+        )
+        for (i in outArgs.indices) {
+            when (outArgs[i]) {
+                is IntArray -> {
+                    if (intIdx == 0) {
+                        outArgs[i] = sv.svidWithFlags
+                        firstIntIdx = i
+                    } else outArgs[i] = deriveConstellationTypes(sv.svidWithFlags)
+                    intIdx++
+                }
+                is FloatArray -> {
+                    if (floatIdx < floatArrays.size) outArgs[i] = floatArrays[floatIdx]
+                    floatIdx++
+                }
+            }
+        }
+        if (firstIntIdx > 0 && outArgs[firstIntIdx - 1] is Int) {
+            outArgs[firstIntIdx - 1] = sv.count
+        }
+        if (!gnssSvRewriteLogged.getAndSet(true)) {
+            logLoc("[SysLoc] SvStatus dispatch rewrite active: $tag (${outArgs.size} args, count=$satCount)")
+        }
+        chain.proceed(outArgs)
+    } catch (t: Throwable) {
+        logLoc("[SysLoc] SvStatus rewrite failed: $t")
+        chain.proceed(chain.args.toTypedArray())
+    }
+}
+
+/** 从打包的 svidWithFlags 派生星座类型数组。打包格式见 GnssFastMockEngine.packSvidWithFlags：
+ *  API 30+ 为 (svid shl 12) | (const shl 8) | flags —— 星座在 bits[11:8]，应 shr 8；
+ *  legacy 为 (svid shl 8) | (const shl 4) | flags —— 星座在 bits[7:4]，应 shr 4。
+ *  此前 SDK≥30 分支写成 shr 12，取到的是 svid 低位 */
 private fun deriveConstellationTypes(svidWithFlags: IntArray): IntArray =
     if (android.os.Build.VERSION.SDK_INT >= 30) {
-        IntArray(svidWithFlags.size) { i -> (svidWithFlags[i] shr 12) and 0xF }
-    } else {
         IntArray(svidWithFlags.size) { i -> (svidWithFlags[i] shr 8) and 0xF }
+    } else {
+        IntArray(svidWithFlags.size) { i -> (svidWithFlags[i] shr 4) and 0xF }
     }

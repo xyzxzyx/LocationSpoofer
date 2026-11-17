@@ -43,6 +43,11 @@ object SystemAccelHooker {
     @Volatile private var catalogReady = false
     @Volatile private var lastAppliedKey: String? = null
     @Volatile private var lastGate = 0.0
+    @Volatile private var lastInstallAttemptAt = 0L
+    @Volatile private var lastReportedLoadError: String? = null
+
+    @Volatile private var cachedUids: List<Int> = emptyList()
+    @Volatile private var cachedUidsKey: String? = null
 
     private val heartbeatListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {}
@@ -51,11 +56,19 @@ object SystemAccelHooker {
 
     /** Entry point: LocationHooker.handleSystemProcess (system_server branch). */
     fun onSystemServerReady(config: JSONObject?) {
+        lastInstallAttemptAt = android.os.SystemClock.elapsedRealtime()
         if (nativeInstalled) return
         try {
             if (!SystemAccelNative.ensureLoaded()) {
-                XposedBridge.log("[SysAccel] native load failed: ${SystemAccelNative.loadError()}")
-                HookStatus.error("hookSystemAccel", IllegalStateException("native load failed"))
+                // 详情必须透出：状态页此前只显示笼统的 "native load failed"，
+                // 真机排查时看不到是 loadLibrary 失败还是找不到解压目录（HyperOS 4.0.5 实证）
+                val detail = SystemAccelNative.loadError()
+                XposedBridge.log("[SysAccel] native load failed: $detail")
+                // 配置轮询会按 5 秒退避反复重试，状态页错误只记录一次，避免每秒刷一条
+                if (detail != lastReportedLoadError) {
+                    lastReportedLoadError = detail
+                    HookStatus.error("hookSystemAccel", IllegalStateException("native load failed: $detail"))
+                }
                 return
             }
             val status = SystemAccelNative.install(LIBRARY_PATH)
@@ -77,6 +90,17 @@ object SystemAccelHooker {
             XposedBridge.log("[SysAccel] onSystemServerReady error: $t")
             HookStatus.error("hookSystemAccel", t)
         }
+    }
+
+    /**
+     * 未安装成功时随配置轮询重试（幂等，5 秒退避）。首次安装在 system_server 最早期执行，
+     * 此时 SensorService 还没启动、libsensorservice.so 也可能尚未加载，locate/注册都会失败；
+     * system_server 不会重启，错过就只能靠这里补装。
+     */
+    fun ensureInstalled(config: JSONObject?) {
+        if (nativeInstalled) return
+        if (android.os.SystemClock.elapsedRealtime() - lastInstallAttemptAt < 5_000L) return
+        onSystemServerReady(config)
     }
 
     /** Called from the 1 s config worker in system_server with the latest motion speed. */
@@ -166,8 +190,22 @@ object SystemAccelHooker {
                 config.optInt("step_cadence_spm", 165).coerceIn(60, 240).toDouble()
             }
             val startMs = config.optLong("start_timestamp", System.currentTimeMillis())
-            val epochNs = startMs * 1_000_000L
-            val uids = resolveTargetUids(config, global)
+            // native 引擎按 CLOCK_MONOTONIC 计时（stream.cpp: elapsed = nowNs - epoch）：
+            // epoch 必须是单调时基上的"会话起点"刻度，墙钟 ns（≈1.77e18）远大于单调钟，
+            // 直接传墙钟会让 elapsedSec 恒为 0、步数永远冻结在 baseSteps。这里把（锚定后的）
+            // 会话已流逝时长映射到单调时基：epoch = 当前单调时刻 − 会话已流逝时长，
+            // 与进程级 SensorStepHooker 的墙钟步数推进保持同速率
+            val sessionElapsedMs = effectiveSessionNow(config) - startMs
+            val epochNs = android.os.SystemClock.elapsedRealtimeNanos() - sessionElapsedMs * 1_000_000L
+            // uid 解析在全局模式下要遍历全部已安装应用，不能每秒重算：
+            // 仅当模式开关或白名单变化时重新解析
+            val uidKey = "$global|" + (config.optJSONArray("system_hook_packages")
+                ?.let { a -> (0 until a.length()).joinToString(",") { a.optString(it) } } ?: "")
+            if (uidKey != cachedUidsKey) {
+                cachedUids = resolveTargetUids(config, global)
+                cachedUidsKey = uidKey
+            }
+            val uids = cachedUids
             val key = "$enable|$cadence|$epochNs|${uids.sorted()}|$speed"
             if (key == lastAppliedKey) return
             lastAppliedKey = key

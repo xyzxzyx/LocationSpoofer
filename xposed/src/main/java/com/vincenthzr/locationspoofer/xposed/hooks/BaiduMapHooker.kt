@@ -246,7 +246,7 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                 var result = chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
-                    result = config.optInt("satellite_count", 20)
+                    result = config.optInt("satellite_count", 20).coerceIn(4, 32)
                 }
                 return@hookAllMethods result
             }

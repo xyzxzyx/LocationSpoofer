@@ -109,6 +109,13 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        // 必须保留解压式打包：liblocation_accel.so 由 system_server 里的模块加载器加载
+        // （LSPosed 注入的 system_server 命名空间加载不了 APK 内嵌 so，且 PM 不解压时
+        // /data/app/<pkg>/lib/arm64/ 下没有兜底文件），extractNativeLibs=false 会直接导致
+        // "hookSystemAccel: IllegalStateException: native load failed"（HyperOS 4.0.5 真机实证）
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 }
 

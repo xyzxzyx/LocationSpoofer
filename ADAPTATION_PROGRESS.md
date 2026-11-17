@@ -20,11 +20,11 @@
 | 系统 | 适配器 | 状态 | 已验证的系统版本 | 备注 |
 |---|---|---|---|---|
 | 原生 AOSP / Pixel | `AospVendor` | ⚠️ | Android 17 | Pixel 8 Pro 实测定位、路线和停止后回到真实位置；Wi-Fi / 基站 / 蓝牙 / 计步未单独验证，见下方"按组件" |
-| 小米 HyperOS / MIUI | `HyperOsVendor` | ❔ | — | 本版重新引入：沿用 AOSP 系统服务候选，豁免小米自有定位融合组件；尚未在本版真机复验 |
+| 小米 HyperOS / MIUI | `HyperOsVendor` | ⚠️ | HyperOS 4.0.5（Android 17） | Redmi K40 Gaming 真机：系统级 hook 挂载全绿（定位三层投递 / Wi-Fi / Connectivity jarjar 类 / 基站 / AppOps，2026-11-16 LSPosed 日志核实）；GnssStatus args 修复后"精度红绿交替"待复验；MIUI 模糊定位改写为本版新增（待验证）；融合引擎豁免策略待决策（`SALVAGE-XIAOMI-2026-11-17.md` §6） |
 | OPPO ColorOS / 一加 OxygenOS | `ColorOsVendor` / `ColorOs16Vendor` | ❔ | — | ColorOS 16 候选来自 v3 实机资料；本版未做 Root 模式真机复验，厂商定位组件另行豁免 |
-| 三星 One UI | `OneUiVendor` | ❔ | — | 本版自动命中家族适配器，系统服务候选沿用 AOSP 基线；未实机验证 |
-| vivo OriginOS | `OriginOsVendor`（Root）；无（免 Root 模式） | ⚠️ | OriginOS 6（Android 16） | V2307A 未 Root 实测，需允许后台高耗电；Root 模式未验证，详见下方"免 Root 模式" |
-| 其他（MagicOS / EMUI、Flyme） | `MagicOsVendor` / `FlymeVendor` | ❔ | — | 本版自动命中家族适配器，系统服务候选沿用 AOSP 基线；未实机验证 |
+| 三星 One UI | `OneUiVendor` | ❔ | — | 本版自动命中家族适配器，系统服务候选沿用 AOSP 基线；失效版本抢救未发现 One UI 专属 Hook 知识（语料中厂商级实现只有小米/OPPO），未实机验证（`SALVAGE-OTHER-ROMS-2026-11-17.md`） |
+| vivo OriginOS | `OriginOsVendor`（Root）；无（免 Root 模式） | ⚠️ | OriginOS 6（Android 16） | V2307A 未 Root 实测，需允许后台高耗电；Root 模式未验证，详见下方"免 Root 模式"；Root 层抢救未发现 OriginOS 专属类名覆盖，AOSP 基线不变（`SALVAGE-OTHER-ROMS-2026-11-17.md`） |
+| 其他（MagicOS / EMUI、Flyme） | `MagicOsVendor` / `FlymeVendor` | ❔ | — | 本版自动命中家族适配器；新增华为 `HwLocationManagerService` getLastLocation 附加投放点（anydoor EMUI 9 真机证据，失效版本抢救移植，**待真机复验**）与 provider 白名单（EMUI/骁龙 `hiflp`、MTK `lbs` 不再被清除）；未实机验证（`SALVAGE-OTHER-ROMS-2026-11-17.md`） |
 
 ### 免 Root 模式（vivo V2307A，OriginOS 6，Android 16）
 
@@ -57,6 +57,7 @@
 |---|---|---|---|
 | Pixel 8 Pro (husky) | Android 17 | 2026-10 | LSPosed 2.2.1（API 102），arm64-v8a 调试版 |
 | vivo V2307A | OriginOS 6（Android 16） | 2026-10 | 未 Root，免 Root 模式实测；Root 模式未验证 |
+| Redmi K40 Gaming (ares) | HyperOS 4.0.5.0.XAACNXM（Android 17 / API 37） | 2026-11 | KernelSU + LSPosed；系统级 hook 挂载经日志核实（SALVAGE-XIAOMI-2026-11-17.md §3），功能级复验未完成 |
 
 ---
 

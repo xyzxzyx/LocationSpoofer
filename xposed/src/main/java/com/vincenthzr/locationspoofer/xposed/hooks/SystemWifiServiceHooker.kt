@@ -287,7 +287,8 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                     fakeList.add(fakeScanResult)
                 }
 
-                if (mockWifi && wifiObj != null) {
+                // 走到这里 mockWifi 必为 true（false 已在上方透传返回）
+                if (wifiObj != null) {
                     val isConnected = wifiObj.optBoolean("isConnected", false)
                     val connectedWifi = if (isConnected) wifiObj.optJSONObject("connectedWifi") else null
                     if (connectedWifi != null) {
@@ -303,8 +304,8 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                     }
                 }
 
-                // 若没有采集或设置 Wi-Fi 列表，按坐标 Hash 稳定生成 5 个虚拟热点（仅在开关开启时兜底）
-                if (mockWifi && fakeList.isEmpty()) {
+                // 若没有采集或设置 Wi-Fi 列表，按坐标 Hash 稳定生成 5 个虚拟热点兜底
+                if (fakeList.isEmpty()) {
                     val lat = config.optDouble("lat", 0.0)
                     val lng = config.optDouble("lng", 0.0)
                     val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())

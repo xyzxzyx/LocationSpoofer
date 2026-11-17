@@ -114,6 +114,9 @@
     <string name="hook_process_unknown">其它进程</string>
     <string name="hook_component_location_manager_service">定位服务</string>
     <string name="hook_component_location_provider_manager">定位提供者管理</string>
+    <string name="hook_component_gnss_status_dispatch">GNSS 卫星状态派发</string>
+    <string name="hook_component_miui_blur_location_manager">小米模糊定位（MIUI/HyperOS）</string>
+    <string name="hook_component_hw_location_manager_override">华为定位覆盖（EMUI/MagicOS）</string>
     <string name="hook_component_wifi_service">Wi-Fi 服务</string>
     <string name="hook_component_wifi_scanner_service">Wi-Fi 扫描服务</string>
     <string name="hook_component_connectivity_service">网络连接服务</string>

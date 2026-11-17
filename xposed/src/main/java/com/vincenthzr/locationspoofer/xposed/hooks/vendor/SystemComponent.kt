@@ -70,4 +70,22 @@ enum class SystemComponent(val process: SystemProcess) {
      * 更早的版本是 gatt.GattService（registerScanner + startScan 两步）
      */
     BLUETOOTH_SCAN_SERVICE(SystemProcess.BLUETOOTH),
+
+    /**
+     * MIUI/HyperOS 模糊定位服务（MiuiBlurLocationManager[Impl]）：小米在 system_server 内
+     * 自有的"模糊定位/模糊基站"实现，把真实位置按隐私设置降精度后单独发给特定 App——
+     * 这条路径绕开 LocationProviderManager 的常规改写点，模拟开启时会把真实坐标（哪怕已模糊）
+     * 送给 App，与伪造的 GNSS 自相矛盾。只有小米系 ROM 存在该类，其它机型查不到即整体跳过。
+     */
+    MIUI_BLUR_LOCATION_MANAGER(SystemProcess.SYSTEM_SERVER),
+
+    /**
+     * 华为 EMUI / MagicOS 的 LocationManagerService 子类覆盖点
+     * （`com.android.server[.location].HwLocationManagerService`）：华为把 `getLastLocation`
+     * 覆盖进自有子类，只 hook AOSP 基类会漏掉子类 override 的调用（anydoor 在华为 EMUI 9
+     * 真机上以"AOSP 基类 + Hw 子类双目标"实测通过，失效版本抢救移植）。
+     * 该组件只作为 [SystemComponent.LOCATION_MANAGER_SERVICE] 之外的附加投放点，
+     * 候选仅由 MagicOsVendor 提供，其它机型查不到即整体跳过。
+     */
+    HW_LOCATION_MANAGER_OVERRIDE(SystemProcess.SYSTEM_SERVER),
 }

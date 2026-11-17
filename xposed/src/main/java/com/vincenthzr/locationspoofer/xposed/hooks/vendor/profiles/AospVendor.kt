@@ -70,10 +70,17 @@ object AospVendor : SystemHookVendor {
             "com.android.server.AppOpsService",
         )
         SystemComponent.BLUETOOTH_SCAN_SERVICE -> listOf(
+            // Android 17（2025-03 起主线）：le_scan 包拆分，注册与启动合并为 ScanBinder.registerAndStartScan
             "com.android.bluetooth.le_scan.ScanBinder",
+            // 2025-03 主线重构：GattService 的 registerScanner 下沉到 ScanController
+            "com.android.bluetooth.le_scan.ScanController",
             "com.android.bluetooth.gatt.GattService",
             "com.android.bluetooth.btservice.AdapterService",
         )
+        // MIUI 模糊定位是小米独有定制类，原生系统不存在；候选只由 HyperOsVendor 提供
+        SystemComponent.MIUI_BLUR_LOCATION_MANAGER -> emptyList()
+        // HwLocationManagerService 是华为 EMUI/MagicOS 的独有覆盖点，候选只由 MagicOsVendor 提供
+        SystemComponent.HW_LOCATION_MANAGER_OVERRIDE -> emptyList()
     }
 
     /**

@@ -9,6 +9,16 @@ class RootManager {
 
     companion object {
         private const val TAG = "LocationSpoofer"
+
+        /** 包名白名单字符集：进入 root shell 前强制校验（防命令注入） */
+        private val SAFE_PACKAGE = Regex("^[A-Za-z0-9._]{1,255}$")
+
+        /**
+         * 包名可能经环境导入等外部输入进入配置（MainViewModelDataIO → ConfigManager →
+         * 本类的豁免/强停命令），未校验直接内插进 `su -c` 会构成 root 级命令注入。
+         * 不合法的包名返回 null，调用方跳过。
+         */
+        fun safePackage(pkg: String): String? = pkg.takeIf { SAFE_PACKAGE.matches(it) }
     }
 
     suspend fun checkRootAccess(): Boolean =
@@ -20,13 +30,17 @@ class RootManager {
 
     suspend fun applyRootBackgroundExemptions(packageName: String = APP_PACKAGE_NAME): Boolean =
         withContext(Dispatchers.IO) {
+            val pkg = safePackage(packageName) ?: run {
+                android.util.Log.w(TAG, "Refusing root command for invalid package name")
+                return@withContext false
+            }
             val cmds = """
-                dumpsys deviceidle whitelist +$packageName 2>/dev/null || true
-                cmd appops set $packageName RUN_IN_BACKGROUND allow 2>/dev/null || true
-                cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
-                cmd appops set $packageName WAKE_LOCK allow 2>/dev/null || true
-                cmd appops set $packageName AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null || true
-                am set-standby-bucket $packageName active 2>/dev/null || true
+                dumpsys deviceidle whitelist +$pkg 2>/dev/null || true
+                cmd appops set $pkg RUN_IN_BACKGROUND allow 2>/dev/null || true
+                cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
+                cmd appops set $pkg WAKE_LOCK allow 2>/dev/null || true
+                cmd appops set $pkg AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null || true
+                am set-standby-bucket $pkg active 2>/dev/null || true
             """.trimIndent()
             executeCommand(cmds) != "ERROR"
         }
@@ -40,14 +54,20 @@ class RootManager {
     suspend fun applyTargetKeepAliveExemptions(packages: List<String>): Boolean =
         withContext(Dispatchers.IO) {
             if (packages.isEmpty()) return@withContext true
-            val cmds = packages.joinToString("\n") { pkg ->
+            val safe = packages.mapNotNull { pkg ->
+                safePackage(pkg) ?: run {
+                    android.util.Log.w(TAG, "Skipping invalid package name in keep-alive exemptions")
+                    null
+                }
+            }
+            if (safe.isEmpty()) return@withContext true
+            val cmds = safe.joinToString("\n") { pkg ->
                 """
                     dumpsys deviceidle whitelist +$pkg 2>/dev/null || true
                     cmd appops set $pkg RUN_IN_BACKGROUND allow 2>/dev/null || true
                     cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
                     cmd appops set $pkg WAKE_LOCK allow 2>/dev/null || true
                     am set-standby-bucket $pkg active 2>/dev/null || true
-                    cmd power set-fixed-device-mode 2>/dev/null || true
                 """.trimIndent()
             }
             executeCommand(cmds) != "ERROR"
@@ -86,7 +106,15 @@ class RootManager {
     /** Force-stops selected apps so their next launch loads the current module and configuration. */
     suspend fun forceStopApps(packages: List<String>): List<Pair<String, Boolean>> =
         withContext(Dispatchers.IO) {
-            packages.map { pkg -> pkg to (executeCommand("am force-stop $pkg") != "ERROR") }
+            packages.map { pkg ->
+                val safe = safePackage(pkg)
+                if (safe == null) {
+                    android.util.Log.w(TAG, "Skipping force-stop for invalid package name")
+                    pkg to false
+                } else {
+                    pkg to (executeCommand("am force-stop $safe") != "ERROR")
+                }
+            }
         }
 
     suspend fun grantMockLocation(): Boolean = withContext(Dispatchers.IO) {

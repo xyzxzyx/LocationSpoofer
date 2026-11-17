@@ -6,6 +6,7 @@ import com.vincenthzr.locationspoofer.vendor.VendorScheme
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.AospVendor
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.ColorOsVendor
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.HyperOsVendor
+import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.MagicOsVendor
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.profiles.versions.ColorOs16Vendor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -76,10 +77,49 @@ class VendorRegistryTest {
 
     @Test
     fun `every component has an aosp baseline candidate`() {
-        for (component in SystemComponent.entries) {
+        // MIUI_BLUR_LOCATION_MANAGER 是小米独有定制类（AospVendor KDoc 的维护约定：
+        // OEM 独有类名放对应 OEM 适配器），原生系统不存在，按设计没有 AOSP 基线候选；
+        // HW_LOCATION_MANAGER_OVERRIDE 同理，是华为 EMUI/MagicOS 的独有覆盖点。
+        // 两者相关部署都按家族门控，非对应机型不会发起查找。
+        val oemOnlyComponents = setOf(
+            SystemComponent.MIUI_BLUR_LOCATION_MANAGER,
+            SystemComponent.HW_LOCATION_MANAGER_OVERRIDE,
+        )
+        for (component in SystemComponent.entries - oemOnlyComponents) {
             assertTrue("$component has no AOSP candidate", AospVendor.classCandidates(component).isNotEmpty())
         }
+        assertTrue(AospVendor.classCandidates(SystemComponent.MIUI_BLUR_LOCATION_MANAGER).isEmpty())
+        assertTrue(AospVendor.classCandidates(SystemComponent.HW_LOCATION_MANAGER_OVERRIDE).isEmpty())
+        assertTrue(
+            HyperOsVendor.classCandidates(SystemComponent.MIUI_BLUR_LOCATION_MANAGER)
+                .contains("com.android.server.location.MiuiBlurLocationManagerImpl")
+        )
+        assertTrue(
+            MagicOsVendor.classCandidates(SystemComponent.HW_LOCATION_MANAGER_OVERRIDE)
+                .contains("com.android.server.location.HwLocationManagerService")
+        )
         assertEquals(AospVendor, VendorRegistry.ALL.last())
+    }
+
+    @Test
+    fun `magic os provides only the hw override candidates`() {
+        val profile = samples.getValue(RomFamily.MAGICOS_EMUI)
+        assertEquals("magicos", VendorRegistry.select(profile).id)
+        // 常规组件沿用 AOSP 基线：EMUI/MagicOS 没有整体替换九类系统服务（anydoor EMUI 9 实测）。
+        for (component in SystemComponent.entries - SystemComponent.HW_LOCATION_MANAGER_OVERRIDE) {
+            assertTrue(
+                "$component should stay on the AOSP baseline",
+                MagicOsVendor.classCandidates(component).isEmpty()
+            )
+        }
+        // 抢救出的两个候选：新旧包名都保留，SystemClassLocator 按序尝试。
+        assertEquals(
+            listOf(
+                "com.android.server.location.HwLocationManagerService",
+                "com.android.server.HwLocationManagerService",
+            ),
+            MagicOsVendor.classCandidates(SystemComponent.HW_LOCATION_MANAGER_OVERRIDE)
+        )
     }
 
     @Test

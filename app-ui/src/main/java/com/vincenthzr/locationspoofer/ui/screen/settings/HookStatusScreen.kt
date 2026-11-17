@@ -274,6 +274,7 @@ private fun processName(process: String): Int = when (process) {
 private fun componentName(name: String): Int? = when (name) {
     "LOCATION_MANAGER_SERVICE" -> R.string.hook_component_location_manager_service
     "LOCATION_PROVIDER_MANAGER" -> R.string.hook_component_location_provider_manager
+    "GNSS_STATUS_DISPATCH" -> R.string.hook_component_gnss_status_dispatch
     "WIFI_SERVICE" -> R.string.hook_component_wifi_service
     "WIFI_SCANNER_SERVICE" -> R.string.hook_component_wifi_scanner_service
     "CONNECTIVITY_SERVICE" -> R.string.hook_component_connectivity_service
@@ -281,5 +282,7 @@ private fun componentName(name: String): Int? = when (name) {
     "APPOPS_SERVICE" -> R.string.hook_component_appops_service
     "TELEPHONY_PHONE_MANAGER" -> R.string.hook_component_telephony_phone_manager
     "BLUETOOTH_SCAN_SERVICE" -> R.string.hook_component_bluetooth_scan_service
+    "MIUI_BLUR_LOCATION_MANAGER" -> R.string.hook_component_miui_blur_location_manager
+    "HW_LOCATION_MANAGER_OVERRIDE" -> R.string.hook_component_hw_location_manager_override
     else -> null
 }

@@ -58,7 +58,9 @@ class MockLocationPusher(private val context: Context) {
         } else wgs.lat to wgs.lng
         val altitude = RouteEngine.realisticAltitude(config, now)
         val accuracy = jitter.accuracy(now / 1000.0, enableJitter)
-        val satellites = config.optInt("satellite_count", 20)
+        // 与 GnssStatus 引擎同口径（coerceIn 4~32）：satellite_count=0/超界时 mock Location
+        // 的 satellites extra 不与伪造 GnssStatus 矛盾
+        val satellites = config.optInt("satellite_count", 20).coerceIn(4, 32)
 
         for (provider in providers) {
             val location = buildLocation(provider, lat, lng, altitude, motion.bearing, motion.speed, now, satellites,

@@ -65,13 +65,12 @@ internal fun LocationHooker.hookWifiState(
                 )
             ) return@hookMethod chain.proceed(chain.args.toTypedArray())
             val mockWifi = config.optBoolean("mock_wifi", true)
-            val wifiObj = config.optJSONObject("wifi_json")
-            val hasWifiData =
-                wifiObj != null && (wifiObj.has("connectedWifi") || wifiObj.optJSONArray(
-                    "nearbyWifi"
-                )?.length() ?: 0 > 0)
+            // 与 getWifiState()（mock_wifi=true 时无条件报 WIFI_STATE_ENABLED）保持一致：
+            // isWifiEnabled 在 mock 模式下恒 true。旧逻辑按 hasWifiData 返回 false 会与
+            // "状态码=ENABLED + 扫描结果里有假热点"自相矛盾——Wi-Fi 开关关闭却扫得到热点
+            // 物理上不可能，属于反检测特征；"已开启但未连接"才是真实设备常见状态。
             if (mockWifi) {
-                return@hookMethod hasWifiData
+                return@hookMethod true
             }
             return@hookMethod chain.proceed(chain.args.toTypedArray())
         }

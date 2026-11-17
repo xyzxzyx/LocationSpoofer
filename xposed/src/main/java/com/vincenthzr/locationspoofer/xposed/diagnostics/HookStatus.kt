@@ -42,6 +42,7 @@ object HookStatus {
     private val located = ConcurrentHashMap<SystemComponent, Located>()
     private val missing = ConcurrentHashMap.newKeySet<SystemComponent>()
     private val methods = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
+    private val linked = ConcurrentHashMap<SystemComponent, MutableSet<String>>()
     private val errors = java.util.Collections.synchronizedList(ArrayList<String>())
 
     // 普通 App 进程里 hookAllMethods 也会调到这里，写线程只在真正需要落盘的系统进程里创建
@@ -75,6 +76,18 @@ object HookStatus {
     fun methodHooked(className: String, methodName: String, count: Int) {
         methods.getOrPut(className) { ConcurrentHashMap() }.merge(methodName, count) { a, b -> maxOf(a, b) }
         if (process != null) scheduleWrite()
+    }
+
+    /**
+     * 把运行期发现的"不在候选名单里的实际被 Hook 类"归到某个组件名下（ServiceManager 捕获的
+     * OEM 子类、从实例字段挖出来的派发对象等）。组件卡片按候选类 + 定位类 + 这里登记的类
+     * 合并方法记录——否则 hooks 明明挂在别名的类上，状态页却显示"未挂上方法"
+     * （HyperOS 4.0.5 真机实证：GNSS 扇出 hook 挂在 GnssStatusProvider 上，
+     * 卡片却只看 GnssManagerService 名下的记录）。
+     */
+    fun linkClassToComponent(component: SystemComponent, className: String) {
+        linked.getOrPut(component) { ConcurrentHashMap.newKeySet() }.add(className)
+        scheduleWrite()
     }
 
     @Volatile private var configPath: String? = null
@@ -138,7 +151,22 @@ object HookStatus {
                 if (loc != null) {
                     put("class", loc.className)
                     put("source", loc.source)
-                    put("methods", JSONObject(methods[loc.className].orEmpty().toSortedMap() as Map<*, *>))
+                }
+                // 方法记录合并口径：定位类 + 该组件全部候选类 + linkClassToComponent 登记的运行期发现类。
+                // hooks 可能在候选列表后段的类上成功（定位类只是第一个找到的候选），只看定位类会把
+                // 实际已挂载的组件误显示为"未挂上方法"
+                val mergedMethods = LinkedHashMap<String, Int>()
+                val classKeys = LinkedHashSet<String>()
+                loc?.className?.let { classKeys.add(it) }
+                classKeys.addAll(VendorRegistry.classCandidates(component))
+                linked[component]?.let { classKeys.addAll(it) }
+                for (className in classKeys) {
+                    for ((methodName, count) in methods[className].orEmpty()) {
+                        mergedMethods.merge(methodName, count) { a, b -> maxOf(a, b) }
+                    }
+                }
+                if (loc != null) {
+                    put("methods", JSONObject(mergedMethods.toSortedMap() as Map<*, *>))
                 }
             })
         }
