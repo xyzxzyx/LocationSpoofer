@@ -111,6 +111,7 @@
     <string name="hook_component_location_manager_service">Location service</string>
     <string name="hook_component_location_provider_manager">Location provider manager</string>
     <string name="hook_component_gnss_status_dispatch">GNSS status dispatch</string>
+    <string name="hook_component_gnss_nmea_dispatch">GNSS NMEA dispatch</string>
     <string name="hook_component_miui_blur_location_manager">Xiaomi blur location (MIUI/HyperOS)</string>
     <string name="hook_component_hw_location_manager_override">Huawei location override (EMUI/MagicOS)</string>
     <string name="hook_component_wifi_service">Wi-Fi service</string>

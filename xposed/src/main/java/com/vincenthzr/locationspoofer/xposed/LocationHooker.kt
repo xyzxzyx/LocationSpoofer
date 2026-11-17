@@ -486,6 +486,9 @@ class LocationHooker : XposedModule() {
             // 系统级 GNSS 卫星派发重写：Oplus 卫星面板等 uid=1000 内部组件与未勾选
             // App 的星历从 GnssStatusListenerHelper/GnssManagerService 扇出点整批重写
             deploy("hookSystemGnssSvStatus") { hookGnssSvStatusDispatch(classLoader) }
+            // 系统级 NMEA 派发改写（FIXES 2026-11-16 遗留项）：真实 RMC/GGA/GSV 经
+            // GnssNmeaProvider 扇出原样到达未勾选 App 与 uid=1000 组件，按句改写为模拟口径
+            deploy("hookSystemGnssNmea") { hookGnssNmeaDispatch(classLoader) }
             // MIUI/HyperOS 模糊定位改写（失效版本抢救移植）：真实位置经 MiuiBlurLocationManager
             // 单独发给特定 App，绕开常规改写点；只在小米系 ROM 上部署，其余机型不查找
             if (VendorRegistry.active.family == RomFamily.HYPEROS_MIUI) {
@@ -657,7 +660,7 @@ class LocationHooker : XposedModule() {
     }
 
     /** The hook call path performs no framework calls, parsing, or file IO. */
-    internal fun readConfig(): JSONObject? = lastConfig
+    internal fun readConfig(): JSONObject? = lastConfig.also { SystemHookUtils.configSnapshot = it }
 
     /** Motion delivery and service discovery need a timer independently of config reception. */
     private fun startConfigWorker() {
@@ -693,6 +696,22 @@ class LocationHooker : XposedModule() {
                                             .invoke(null) as? android.app.Application
                                     }.getOrNull()
                                     if (app != null) TargetProcessKeepAlive.teardown(app)
+                                }
+
+                                // 保活路径 B（App 侧补拉）：进程存活但空闲（业务没起任何服务）时，
+                                // 从进程内补一个前台服务避免被 Cached 回收；已提升/门控不符时内部
+                                // 自行跳过（15 秒退避 + 3 次失败熔断）。进程已死时这段代码根本
+                                // 不会执行——那种场景由 system_server 侧拉活兜底。
+                                // 只在主进程触发：包名不含":"即主进程（pushservice 等子进程不保活）
+                                if (newConfig != null && newConfig.optBoolean("active", false) &&
+                                    !currentPackageName.contains(":")) {
+                                    val app = runCatching {
+                                        Class.forName("android.app.ActivityThread").getDeclaredMethod("currentApplication")
+                                            .invoke(null) as? android.app.Application
+                                    }.getOrNull()
+                                    if (app != null) {
+                                        TargetProcessKeepAlive.ensureForegroundViaSelfStart(app, currentPackageName)
+                                    }
                                 }
 
                                 if (newConfig != null && newConfig.optBoolean("active", false)) {
@@ -766,15 +785,16 @@ class LocationHooker : XposedModule() {
                                     val tCount = capturedTencentListeners.size
                                     val fCount = capturedFusedLocationCallbacks.size
 
-                                    val isStationary = motion.speed <= 0.05
                                     // 标准 android.location.Location 按规范是 WGS-84，高德等 App 会自行转 GCJ-02；
                                     // 这里若直接给 GCJ-02 会被二次加密、偏移数百米（issue #62）
                                     val (targetLat, targetLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "WGS-84")
                                     // 抖动只算一次：分两次调用时经纬度来自不同的随机步，漂移每个周期也会多走一步
-                                    val (pushLat, pushLng) = if (isStationary) targetLat to targetLng else getJitteredLocation(targetLat, targetLng)
+                                    // 定点模式不再旁路抖动（2026-11-17）：确定性有界抖动下静止时的噪声正是真实 GPS
+                                    // 形态，坐标完全冻结才是反检测特征；旧旁路是 OU 游走时代（无界漂离定点）的遗留
+                                    val (pushLat, pushLng) = getJitteredLocation(targetLat, targetLng)
                                     val pushSpeed = motion.speed
                                     val pushBearing = motion.bearing
-                                    val pushAccuracy = if (isStationary) 2.5f else getJitteredAccuracy()
+                                    val pushAccuracy = getJitteredAccuracy()
                                     val pushAltitude = RouteEngine.realisticAltitude(newConfig, effectiveSessionNow(newConfig))
 
                                     val mainHandler = try {
@@ -921,7 +941,8 @@ class LocationHooker : XposedModule() {
                                             val (aMapLat, aMapLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "GCJ-02")
                                             // 一次抽样同时用于 lat/lng：此前拆成两次 getJitteredLocation 调用，
                                             // lat 与 lng 来自两次不同的抖动步进，组合从未被同时采样过
-                                            val (aMapPushLat, aMapPushLng) = if (isStationary) aMapLat to aMapLng else getJitteredLocation(aMapLat, aMapLng)
+                                            // 定点模式不再旁路抖动（见上方 Native 分支说明）
+                                            val (aMapPushLat, aMapPushLng) = getJitteredLocation(aMapLat, aMapLng)
                                             val listenersToNotify = capturedAMapListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -1016,7 +1037,7 @@ class LocationHooker : XposedModule() {
                                         if (bCount > 0 && cl != null && !sysCovered) {
                                             val (baiduLat, baiduLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "BD-09")
                                             // 一次抽样同时用于 lat/lng（见 AMap 分支的说明）
-                                            val (baiduPushLat, baiduPushLng) = if (isStationary) baiduLat to baiduLng else getJitteredLocation(baiduLat, baiduLng)
+                                            val (baiduPushLat, baiduPushLng) = getJitteredLocation(baiduLat, baiduLng)
                                             val listenersToNotify = capturedBaiduListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -1065,7 +1086,7 @@ class LocationHooker : XposedModule() {
                                             try {
                                                 val (tencentLat, tencentLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "GCJ-02")
                                                 // 一次抽样同时用于 lat/lng（见 AMap 分支的说明）
-                                                val (tencentPushLat, tencentPushLng) = if (isStationary) tencentLat to tencentLng else getJitteredLocation(tencentLat, tencentLng)
+                                                val (tencentPushLat, tencentPushLng) = getJitteredLocation(tencentLat, tencentLng)
                                                 val tencentLocInterface = Class.forName(
                                                     "com.tencent.map.geolocation.TencentLocation",
                                                     false,

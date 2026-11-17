@@ -6,6 +6,7 @@ import android.location.Location
 import android.location.LocationManager
 import com.vincenthzr.locationspoofer.utils.RouteEngine
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
+import com.vincenthzr.locationspoofer.xposed.hooks.network.buildFakeCellInfoList
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemClassLocator
 import com.vincenthzr.locationspoofer.xposed.hooks.vendor.SystemComponent
 import com.vincenthzr.locationspoofer.xposed.utils.XposedBridge
@@ -22,18 +23,25 @@ import org.json.JSONObject
 // 都在 system_server 里 hook `com.android.server.location.MiuiBlurLocationManager[Impl]`：
 // 这是小米自有的"模糊定位/模糊基站"隐私组件，把真实位置按用户隐私设置降精度后单独发给
 // 特定 App。这条路径绕开 LocationProviderManager 的常规改写点（onReportLocation /
-// acceptLocationChange 都拦不到它），模拟开启时 App 可能拿到"真实坐标（哪怕已模糊）"，
+// acceptLocationChange 都拦不到），模拟开启时 App 可能拿到"真实坐标（哪怕已模糊）"，
 // 与伪造的 GNSS 自相矛盾——对反作弊类检测就是一条真实的交叉校验线索。
 //
-// 移植的行为（三个只读出口，均为改写返回值）：
+// 移植的行为（2026-11-17 语义修正版）：
+// - 调用方门控：只对目标 App 改写（isTargetCaller，与主链路 getLastLocation / getAllCellInfo
+//   同一判定）；uid≤1000 系统内部组件与非目标 App 一律透传，保留 MIUI 自身的隐私降精度行为。
+//   此前对任意调用方统一改写/清空，会把伪造坐标喂给没被模拟的非目标 App（如拿了模糊定位
+//   权限的系统天气 App），也会把真实基站透传给目标 App。
 // - getBlurryLocation：Location（或位置容器）→ 按当前帧伪造坐标重建；构造失败时返回 null
 //   抑制回调，绝不回退真实对象（与 GnssStatus/NmeaRewrite 的失败语义一致）。
-// - getBlurryCellLocation / getBlurryCellInfos：仅当 mock_cell=true 时清空（null/空表），
-//   mock_cell=false 透传——与 2026-11-16 网络子系统门控语义对齐（不开基站伪造 = 全透传）。
-//
-// 未移植（有意）：xposedfake 还 hook 了同类的 handleGpsLocationChangedLocked 阻断 MIUI
-// 缓存真实 GPS——但它的调用方识别逻辑对无包名参数的方法恒为 false（等于死代码），且阻断
-// MIUI 内部写入路径的副作用未知，在只读出口已全部覆盖的前提下收益存疑，先不动。
+// - getBlurryCellLocation / getBlurryCellInfos：与主链路（getAllCellInfo / getCellLocation /
+//   requestCellInfoUpdate，2026-11-16 门控修复确立）同一语义——mock_cell=true 派发与
+//   getAllCellInfo 同源（buildFakeCellInfoList）的伪造基站；mock_cell=false 抑制为空。
+//   此前"mock_cell=false 透传"会把真实城市/地区交给已被模拟 GPS 覆盖的目标 App，
+//   与主链路自相矛盾（主链路对目标一律不透传真实基站）；移植时错引了 Wi-Fi 的
+//   "关闭=透传"语义——基站链路的确立语义是"目标一律不透传真实基站"。
+// - 未移植（有意）：xposedfake 还 hook 了同类的 handleGpsLocationChangedLocked 阻断 MIUI
+//   缓存真实 GPS——但它的调用方识别逻辑对无包名参数的方法恒为 false（等于死代码），且阻断
+//   MIUI 内部写入路径的副作用未知，在只读出口已全部覆盖的前提下收益存疑，先不动。
 // ==========================================================================
 
 private fun logBlur(msg: String) {
@@ -50,15 +58,15 @@ internal fun LocationHooker.hookMiuiBlurLocation(classLoader: ClassLoader) {
     ) ?: return
 
     var hooked = 0
-    hooked += hookBlurMethod(blurClazz, "getBlurryLocation") { chain, config ->
+    hooked += hookBlurMethod(blurClazz, "getBlurryLocation") { chain, config, _ ->
         val original = runCatching { chain.proceed() }.getOrNull()
         rewriteBlurryLocation(config, original)
     }
-    hooked += hookBlurMethod(blurClazz, "getBlurryCellLocation") { chain, config ->
-        if (config.optBoolean("mock_cell", false)) null else chain.proceed()
+    hooked += hookBlurMethod(blurClazz, "getBlurryCellLocation") { _, config, method ->
+        rewriteBlurryCellLocation(classLoader, config, method)
     }
-    hooked += hookBlurMethod(blurClazz, "getBlurryCellInfos") { chain, config ->
-        if (config.optBoolean("mock_cell", false)) emptyList<Any>() else chain.proceed()
+    hooked += hookBlurMethod(blurClazz, "getBlurryCellInfos") { _, config, _ ->
+        rewriteBlurryCellInfos(classLoader, config)
     }
     if (hooked > 0) {
         logBlur("[SysLoc] MiuiBlurLocation hooked: $hooked methods on ${blurClazz.name}")
@@ -67,22 +75,33 @@ internal fun LocationHooker.hookMiuiBlurLocation(classLoader: ClassLoader) {
 
 /**
  * 对 [clazz] 上名字为 [methodName] 的全部重载挂 Hook；模拟未开启（config 缺失或 active=false）
- * 时一律透传原样（保留 MIUI 自身的隐私降精度行为），开启时由 [replacement] 决定返回值。
- * 返回实际挂载的方法数；方法不存在返回 0（旧版 MIUI 类名差异下属正常形态，不报错）。
+ * 或调用方不是目标 App 时一律透传原样（保留 MIUI 自身的隐私降精度行为），命中时由
+ * [replacement] 决定返回值。返回实际挂载的方法数；方法不存在返回 0（旧版 MIUI 类名差异下属正常形态，不报错）。
  */
 private fun LocationHooker.hookBlurMethod(
     clazz: Class<*>,
     methodName: String,
-    replacement: (chain: XposedInterface.Chain, config: JSONObject) -> Any?
+    replacement: (chain: XposedInterface.Chain, config: JSONObject, method: java.lang.reflect.Executable) -> Any?
 ): Int {
     return try {
-        XposedHelpers.hookAllMethods(clazz, methodName) { chain, _ ->
+        XposedHelpers.hookAllMethods(clazz, methodName) { chain, method ->
             val config = readConfig()
             if (config == null || !config.optBoolean("active", false)) {
                 return@hookAllMethods chain.proceed()
             }
+            // 调用方门控（与主链路同一判定）：uid≤1000 的系统内部组件没有显式包名，
+            // isTargetCaller 恒 false → 透传；非目标 App 同样透传
+            if (!SystemHookUtils.isTargetCaller(
+                    chain.thisObject,
+                    SystemHookUtils.extractPackageName(chain.args),
+                    config,
+                    SystemHookUtils.extractCallerUid(chain.args)
+                )
+            ) {
+                return@hookAllMethods chain.proceed()
+            }
             try {
-                replacement(chain, config)
+                replacement(chain, config, method)
             } catch (t: Throwable) {
                 logBlur("[SysLoc] MiuiBlur $methodName rewrite failed: $t")
                 null
@@ -147,6 +166,48 @@ private fun LocationHooker.rewriteBlurryLocation(config: JSONObject, original: A
         logBlur("[SysLoc] MiuiBlur getBlurryLocation rewrite failed: $t")
         return null
     }
+}
+
+/**
+ * getBlurryCellLocation 返回值改写：与主链路 getAllCellInfo / getCellLocation 同一门控语义。
+ * mock_cell=false → null（抑制；真实基站会暴露真实城市/地区，主链路对目标一律不透传）；
+ * mock_cell=true → 与 getAllCellInfo 同源（buildFakeCellInfoList）的伪造基站。
+ * 返回值按声明类型分派（CellIdentity / Bundle / CellLocation），识别不了的容器一律 null 抑制。
+ */
+private fun LocationHooker.rewriteBlurryCellLocation(
+    classLoader: ClassLoader,
+    config: JSONObject,
+    method: java.lang.reflect.Executable
+): Any? {
+    if (!config.optBoolean("mock_cell", true)) return null
+    val cells = buildFakeCellInfoList(classLoader, config.optDouble("lat", 0.0), config.optDouble("lng", 0.0), config)
+    val identity = cells.firstOrNull()?.let { cell ->
+        runCatching { XposedHelpers.callMethod(cell, "getCellIdentity") }.getOrNull()
+    } ?: return null
+    val returnType = (method as? java.lang.reflect.Method)?.returnType?.name ?: return identity
+    return when {
+        returnType.contains("CellIdentity") -> identity
+        returnType == "android.os.Bundle" -> android.os.Bundle().also { bundle ->
+            runCatching {
+                XposedHelpers.callMethod(identity, "asCellLocation")?.let { cellLocation ->
+                    XposedHelpers.callMethod(cellLocation, "fillInNotifierBundle", bundle)
+                }
+            }
+        }
+        returnType == "android.telephony.CellLocation" -> runCatching {
+            XposedHelpers.callMethod(identity, "asCellLocation")
+        }.getOrNull()
+        else -> null // 未知容器形态：抑制，绝不透传真实模糊基站
+    }
+}
+
+/**
+ * getBlurryCellInfos 返回值改写：mock_cell=false → 空列表（抑制，与主链路
+ * getAllCellInfo mock_cell=false 语义一致）；mock_cell=true → 同源伪造基站列表。
+ */
+private fun LocationHooker.rewriteBlurryCellInfos(classLoader: ClassLoader, config: JSONObject): Any? {
+    if (!config.optBoolean("mock_cell", true)) return emptyList<Any>()
+    return buildFakeCellInfoList(classLoader, config.optDouble("lat", 0.0), config.optDouble("lng", 0.0), config)
 }
 
 /** 伪造失败时绝不回退真实模糊位置；只记一次日志，后续静默返回 null。 */

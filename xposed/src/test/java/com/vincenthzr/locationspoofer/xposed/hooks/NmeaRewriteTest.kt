@@ -136,4 +136,66 @@ class NmeaRewriteTest {
         assertTrue(sentences.any { it.startsWith("\$GPGSV") })
         assertTrue(sentences.any { it.startsWith("\$BDGSV") })
     }
+
+    // =========================================================================
+    // 系统级 NMEA 派发兜底（hookGnssNmeaDispatch）：扇出方法返回 void 无法整句丢弃，
+    // GSV 超出模拟星历 / 未知句型时清空内容但保留句结构，校验和必须仍然有效
+    // =========================================================================
+
+    private fun assertChecksumValid(sentence: String) {
+        val body = sentence.removePrefix("$").substringBefore("*")
+        val checksum = sentence.substringAfter("*")
+        assertEquals(checksum, NmeaRewrite.checksum(body))
+    }
+
+    @Test
+    fun `blankGsvSentence clears rows and keeps structure for known talker`() {
+        val fields = mutableListOf(
+            "GPGSV", "3", "3", "12",
+            "17", "23", "188", "27", "19", "15", "205", "31",
+            "23", "41", "097", "39", "25", "09", "315", "35"
+        )
+        val blanked = NmeaRewrite.blankGsvSentence(fields, 20)
+            ?: throw AssertionError("GSV sentence should be blankable")
+        assertChecksumValid(blanked)
+        val out = parseBody(blanked)
+        // 句结构保留：talker / total / seq 原样，字段总数不变（4 行 × 4 空字段）
+        assertEquals("GPGSV", out[0])
+        assertEquals("3", out[1])
+        assertEquals("3", out[2])
+        assertEquals(fields.size, out.size)
+        // 在视数换成模拟口径（count=20 → GPS 星座 5 颗），卫星行全空
+        assertEquals("5", out[3])
+        for (i in 4 until out.size) assertEquals("", out[i])
+    }
+
+    @Test
+    fun `blankGsvSentence uses zero in-view for unknown talker`() {
+        val fields = mutableListOf("GQGSV", "1", "1", "4", "01", "65", "045", "41")
+        val blanked = NmeaRewrite.blankGsvSentence(fields, 20)
+            ?: throw AssertionError("GSV sentence should be blankable")
+        assertChecksumValid(blanked)
+        val out = parseBody(blanked)
+        assertEquals("GQGSV", out[0])
+        assertEquals("0", out[3])
+        for (i in 4 until out.size) assertEquals("", out[i])
+    }
+
+    @Test
+    fun `blankGsvSentence returns null for non gsv sentences`() {
+        val fields = mutableListOf("GPRMC", "123456.00", "A", "3726.0")
+        assertEquals(null, NmeaRewrite.blankGsvSentence(fields, 20))
+    }
+
+    @Test
+    fun `blankGenericSentence keeps type and checksum only`() {
+        val fields = mutableListOf("GNGNS", "11", "3726.0", "N", "12203.0", "E", "1", "12", "0.9", "1.1", "2.0", "3")
+        val blanked = NmeaRewrite.blankGenericSentence(fields)
+            ?: throw AssertionError("generic sentence should be blankable")
+        assertChecksumValid(blanked)
+        val out = parseBody(blanked)
+        assertEquals(fields.size, out.size)
+        assertEquals("GNGNS", out[0])
+        for (i in 1 until out.size) assertEquals("", out[i])
+    }
 }

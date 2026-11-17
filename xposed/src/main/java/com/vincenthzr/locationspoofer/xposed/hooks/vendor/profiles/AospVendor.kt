@@ -46,6 +46,16 @@ object AospVendor : SystemHookVendor {
             // 老版本回退：provider 自带监听扇出
             "com.android.server.location.gnss.GnssLocationProvider",
         )
+        SystemComponent.GNSS_NMEA_DISPATCH -> listOf(
+            // API 31+：NMEA 扇出入口（provider 持有多路复用器，把真实 RMC/GGA/GSV 发给所有监听者）
+            "com.android.server.location.gnss.GnssNmeaProvider",
+            // API 34+ 逐步并入 GnssManagerService（与 GNSS_STATUS_DISPATCH 同构）
+            "com.android.server.location.gnss.GnssManagerService",
+            // 复用器基类：部分 ROM 的扇出直接挂在它或其子类上（ColorOS 16 实证形态）
+            "com.android.server.location.gnss.GnssListenerMultiplexer",
+            // 旧版本回退：provider 自带 NMEA 处理（handleNmeaMessage）
+            "com.android.server.location.gnss.GnssLocationProvider",
+        )
         SystemComponent.WIFI_SERVICE -> listOf(
             "com.android.server.wifi.WifiServiceImpl",
             "com.android.server.WifiService",

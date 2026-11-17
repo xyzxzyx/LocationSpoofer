@@ -275,6 +275,7 @@ private fun componentName(name: String): Int? = when (name) {
     "LOCATION_MANAGER_SERVICE" -> R.string.hook_component_location_manager_service
     "LOCATION_PROVIDER_MANAGER" -> R.string.hook_component_location_provider_manager
     "GNSS_STATUS_DISPATCH" -> R.string.hook_component_gnss_status_dispatch
+    "GNSS_NMEA_DISPATCH" -> R.string.hook_component_gnss_nmea_dispatch
     "WIFI_SERVICE" -> R.string.hook_component_wifi_service
     "WIFI_SCANNER_SERVICE" -> R.string.hook_component_wifi_scanner_service
     "CONNECTIVITY_SERVICE" -> R.string.hook_component_connectivity_service

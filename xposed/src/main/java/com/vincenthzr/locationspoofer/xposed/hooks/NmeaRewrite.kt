@@ -153,4 +153,34 @@ internal object NmeaRewrite {
         ensureSize(fields, index + 1)
         fields[index] = value
     }
+
+    /**
+     * 系统级 NMEA 派发（SystemLocationServiceHooker.hookGnssNmeaDispatch）的兜底：扇出方法
+     * 返回 void，无法整句丢弃，真实 GSV 超出模拟星历 / 未知星座时保留句结构（talker、
+     * total、seq），把"在视数"换成模拟口径并清空全部卫星行——真实星历（svid / 仰角 / 方位 /
+     * 载噪比）绝不通过系统派发链出去。非 GSV 句返回 null（调用方改用同类型合成句）。
+     */
+    fun blankGsvSentence(fields: List<String>, count: Int): String? {
+        if (fields.isEmpty() || !fields[0].endsWith("GSV")) return null
+        val talker = fields[0].removePrefix("$").dropLast(3)
+        val inView = GnssConstellationTable.talkerConstellation(talker)?.let { constellation ->
+            GnssConstellationTable.svRows(count, 0L, false).count { it.constellation == constellation }
+        } ?: 0
+        val kept = listOf(
+            fields[0],
+            fields.getOrElse(1) { "" },
+            fields.getOrElse(2) { "" },
+            inView.toString()
+        )
+        val rows = List(maxOf(0, fields.size - 4)) { "" }
+        val body = (kept + rows).joinToString(",")
+        return "\$$body*${checksum(body)}"
+    }
+
+    /** 未识别句型的整句清空兜底：只保留 talker/类型字段，其余全部置空后重算校验和。 */
+    fun blankGenericSentence(fields: List<String>): String? {
+        if (fields.isEmpty()) return null
+        val body = (listOf(fields[0]) + List(maxOf(0, fields.size - 1)) { "" }).joinToString(",")
+        return "\$$body*${checksum(body)}"
+    }
 }

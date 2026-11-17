@@ -56,6 +56,14 @@ object SystemHookUtils {
     @Volatile
     private var cachedSystemContext: android.content.Context? = null
 
+    /**
+     * 最近一次 readConfig() 读到的配置快照（LocationHooker.readConfig 每次读取时同步写入）。
+     * putSatelliteCounts 等没有 LocationHooker 接收方的静态路径靠它取 satellite_count 口径——
+     * 调用链上都会先 readConfig() 再走到伪造构造，快照必然是当前会话的配置。
+     */
+    @Volatile
+    var configSnapshot: JSONObject? = null
+
     // Lint 的 PrivateApi 检查是在提醒"反射调用的隐藏 API 在不同系统版本上可能改名/消失"——这个提醒
     // 本身是对的，但规避不了：本项目的定位就是在 system_server 里 Hook 系统内部实现，必然要通过
     // 反射拿到 ActivityThread 这类 @hide 类。真正的应对方式不是不用反射，而是本函数已经做到的：
@@ -358,14 +366,10 @@ object SystemHookUtils {
                 val extras = XposedHelpers.callMethod(locObj, "getExtras") as? android.os.Bundle
                 if (extras != null) {
                     extras.remove("mockLocation")
-                    extras.putInt("satellites", 20)
-                    extras.putInt("satellites_in_view", 20)
-                    extras.putInt("satellites_used_in_fix", 18)
+                    putSatelliteCounts(extras::putInt)
                 } else {
                     val bundle = android.os.Bundle()
-                    bundle.putInt("satellites", 20)
-                    bundle.putInt("satellites_in_view", 20)
-                    bundle.putInt("satellites_used_in_fix", 18)
+                    putSatelliteCounts(bundle::putInt)
                     XposedHelpers.callMethod(locObj, "setExtras", bundle)
                 }
             } catch (_: Throwable) {}
@@ -391,5 +395,20 @@ object SystemHookUtils {
             XposedBridge.log("[SysHook] buildFakeLocation failed: $t")
             null
         }
+    }
+
+    /**
+     * 把伪造 Location extras 的卫星计数写成与 GnssStatus 引擎同一个口径（GnssConstellationTable
+     * 的 coerceIn(4, 32)，与 GnssFastMockEngine / LocationGetterHooker / LocationProviderHooker
+     * 一致）。此前这里硬编码 20/20/18：satellite_count 配 10 时，同一个 Location 对象经
+     * getExtras() 读出 20 颗、经 GnssStatus 读出 10 颗，App 交叉比对即得矛盾（AUDIT P1-2
+     * 的第三套口径就是这里）。used_in_fix = visible，与模板 usedInFix 语义对齐。
+     */
+    fun putSatelliteCounts(put: (key: String, value: Int) -> Unit) {
+        val satCount = configSnapshot?.optInt("satellite_count", 20)?.coerceIn(4, 32) ?: 20
+        put("satellites", satCount)
+        put("satellites_in_view", satCount)
+        put("satellites_used_in_fix", satCount)
+        put("satellites_visible", satCount)
     }
 }

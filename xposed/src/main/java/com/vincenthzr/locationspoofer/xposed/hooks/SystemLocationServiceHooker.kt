@@ -442,6 +442,14 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                 // 这正是需要拉活的时刻）。system_context 作为调用方不受 BG-FGS 启动限制。
                 try {
                     val config0 = readConfig()
+                    // [INSTR-TEMP] 保活触发探针：60 秒一次，确认心跳段在跑、函数被调用
+                    val kaProbeSec = System.currentTimeMillis() / 1000L
+                    if (kaProbeSec % 60L == 0L && kaProbeSec != lastKaProbeSec) {
+                        lastKaProbeSec = kaProbeSec
+                        logLoc("[KeepAlive] tick probe: config=${config0 != null} active=${config0?.optBoolean("active", false)} " +
+                            "targets=${config0?.optJSONArray("system_hook_packages")?.length() ?: -1} " +
+                            "disabled=${keepAliveDisabled.size} started=${keepAliveStarted.size}")
+                    }
                     if (config0 != null && config0.optBoolean("active", false)) {
                         tryTargetProcessKeepAlive(config0)
                     } else {
@@ -635,18 +643,18 @@ private val keepAlivePullAt = ConcurrentHashMap<Int, Long>()
 private val keepAliveStrikes = ConcurrentHashMap<Int, Int>()
 /** uid -> 熔断停用（目标两次拉活都活不过 30 秒：大概率未加入模块作用域，继续拉只会崩溃循环） */
 private val keepAliveDisabled = ConcurrentHashMap.newKeySet<Int>()
+/** [INSTR-TEMP] 保活探针去重：上次打印的秒 */
+private var lastKaProbeSec = 0L
 
 private var systemContextRef: android.content.Context? = null
 
 private fun keepAliveSystemContext(): android.content.Context? {
     systemContextRef?.let { return it }
-    return runCatching {
-        val at = Class.forName("android.app.ActivityThread")
-        val current = at.getDeclaredMethod("currentActivityThread").invoke(null) ?: return null
-        val ctx = at.javaClass.getMethod("getSystemContext").invoke(current) as? android.content.Context
-        systemContextRef = ctx
-        ctx
-    }.getOrNull()
+    // 复用 SystemHookUtils.getSystemContext()：这条反射链在其它 hook（WifiService/AppOps 等）
+    // 已真机验证可用。此前自写的 getDeclaredMethod("currentActivityThread") 版本在该方法
+    // 非 public 的 ROM 上 invoke 抛 IllegalAccessException 被 runCatching 吞掉 → 恒 null，
+    // 保活整条链路因此从未执行（12:58 探针实锤 systemContext=null）
+    return SystemHookUtils.getSystemContext().also { systemContextRef = it }
 }
 
 /**
@@ -661,17 +669,36 @@ private fun keepAliveSystemContext(): android.content.Context? {
  * 拉活后 30 秒内进程再次消失累计 2 次即对本会话停用该目标的保活。
  */
 private fun LocationHooker.tryTargetProcessKeepAlive(config: JSONObject) {
-    val ctx = keepAliveSystemContext() ?: return
+    val ctx = keepAliveSystemContext()
+    // [INSTR-TEMP] 每个静默出口都留痕：定位保活链路断点
+    if (ctx == null) {
+        if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: systemContext=null, abort")
+        return
+    }
     val pm = ctx.packageManager
-    val targets = config.optJSONArray("system_hook_packages") ?: return
+    val targets = config.optJSONArray("system_hook_packages")
+    if (targets == null) {
+        if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: system_hook_packages missing, abort")
+        return
+    }
     val now = System.currentTimeMillis()
 
     for (i in 0 until targets.length()) {
         val pkg = targets.optString(i, null) ?: continue
         if (pkg == APP_PACKAGE_NAME || pkg.isBlank()) continue
-        val uid = runCatching { pm.getPackageUid(pkg, 0) }.getOrNull() ?: continue
-        if (uid <= 1000) continue
-        if (keepAliveDisabled.contains(uid)) continue
+        val uid = runCatching { pm.getPackageUid(pkg, 0) }.getOrNull()
+        if (uid == null) {
+            if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: getPackageUid($pkg)=null, skip")
+            continue
+        }
+        if (uid <= 1000) {
+            if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: uid($pkg)=$uid <= 1000, skip")
+            continue
+        }
+        if (keepAliveDisabled.contains(uid)) {
+            if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: $pkg disabled(circuit-broken), skip")
+            continue
+        }
 
         // 进程存活判定：还有该包的活跃监听器，或上次已知 pid 的 /proc 条目还在
         val hasListeners = activeListenerBinders.values.any {
@@ -681,32 +708,45 @@ private fun LocationHooker.tryTargetProcessKeepAlive(config: JSONObject) {
         val procAlive = hasListeners ||
             (lastPid > 0 && runCatching { java.io.File("/proc/$lastPid").exists() }.getOrDefault(false))
         if (procAlive) {
-            keepAliveLastPid[uid] = activeListenerBinders.values.firstOrNull { it.uid == uid }?.pid ?: lastPid
+            // 仅在拿到有效 pid（>0）时更新：监听器注册时 pid 提取可能失败（-1），
+            // 不能把上次已知的存活 pid 覆盖丢掉——否则 /proc 存活判定退化成永远失败
+            val livePid = activeListenerBinders.values.firstOrNull { it.uid == uid }?.pid ?: -1
+            if (livePid > 0) keepAliveLastPid[uid] = livePid
             keepAlivePullAt.remove(uid)
+            keepAliveStrikes.remove(uid)
         } else {
-            // 上次拉活后进程又消失了：记一次 strike
-            val pullAt = keepAlivePullAt.remove(uid)
-            if (pullAt != null && now - pullAt < 30_000L) {
+            // 上次拉活后仍无存活证据：只有距拉活 ≥30 秒还见不到进程才记一次 strike。
+            // 冷启动拉活后 App 初始化 + 注册监听器需要几秒，此期间"无证据"是正常的——
+            // 此前 0.4 秒后就记 strike，两次拉活（间隔 10 秒）内就能累计 2 次误熔断，
+            // 而此时进程其实已经活着（带 FGS），熔断纯属误伤
+            val pullAt = keepAlivePullAt[uid]
+            if (pullAt != null && now - pullAt >= 30_000L) {
+                keepAlivePullAt.remove(uid)
                 val strikes = (keepAliveStrikes[uid] ?: 0) + 1
                 keepAliveStrikes[uid] = strikes
                 if (strikes >= 2) {
                     keepAliveDisabled.add(uid)
-                    logLoc("[KeepAlive] $pkg died twice within 30s of pull — " +
+                    logLoc("[KeepAlive] $pkg unreachable twice within 30s windows after pull — " +
                         "likely not in LSPosed scope; keep-alive disabled for it this session")
                     continue
                 }
             }
         }
 
-        // 存活：会话内只提升一次；已死：重复拉活。两条路径共用 10 秒退避，
-        // 启动失败（pickService 缺候选 / startForegroundService 被拒）不会每个
-        // 400ms 心跳节拍都重试
-        if (keepAliveStarted.contains(uid)) continue
+        // 存活：会话内只提升一次；已死：重复拉活（必须放行——否则"拉活→死→永不重拉"，
+        // strike 永远到不了熔断阈值）。两条路径共用 10 秒退避，启动失败（pickService 缺
+        // 候选 / startForegroundService 被拒）不会每个 400ms 心跳节拍都重试
+        if (procAlive && keepAliveStarted.contains(uid)) continue
         val last = keepAliveAttempts[uid] ?: 0L
         if (now - last < 10_000L) continue
         keepAliveAttempts[uid] = now
 
-        val cn = TargetProcessKeepAlive.pickService(pm, pkg, preferNonLocation = true) ?: continue
+        val cn = TargetProcessKeepAlive.pickService(pm, pkg, preferNonLocation = true)
+        if (cn == null) {
+            // [INSTR-TEMP] pickService=null 是此前 0 条日志的头号嫌疑：留痕
+            if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: pickService($pkg)=null (no candidate passed type/targetSdk gate), skip")
+            continue
+        }
         val intent = android.content.Intent().setComponent(cn)
             // App 侧 TargetProcessKeepAlive 靠这个 action 区分"保活拉起"与"目标自身启动"，
             // 前者提升失败要 stopSelf 清 5 秒义务，后者绝不能替目标停服务
@@ -745,15 +785,27 @@ private fun LocationHooker.dispatchGnssStatus(listener: Any, gnssStatus: Any?, c
         try {
             if (svMethod.parameterCount == 1) {
                 // Android 11+ 标准：GnssStatus 对象 (Parcelable 跨进程分发)
-                val statusObj = gnssStatus ?: GnssFastMockEngine.getOrCreateSpoofedGnssStatus(
-                    classLoader, 20, true, null
-                )
+                val statusObj = gnssStatus ?: run {
+                    // 心跳传入的主对象构造失败时的兜底：按当前配置口径重建，而不是固定 20 颗——
+                    // 否则 satellite_count 配 10 时兜底路径派发 20 颗，与 Location extras 矛盾
+                    val cfg = readConfig()
+                    GnssFastMockEngine.getOrCreateSpoofedGnssStatus(
+                        classLoader,
+                        cfg?.optInt("satellite_count", 20) ?: 20,
+                        cfg?.optBoolean("enable_jitter", true) ?: true,
+                        null
+                    )
+                }
                 if (statusObj != null) {
                     svMethod.invoke(listener, statusObj)
                 }
             } else if (svMethod.parameterCount == 6 || svMethod.parameterCount == 7) {
                 // Android 7~10：6 个数组参数；Android 11 的旧接口多一个 basebandCn0 数组
-                val sv = GnssFastMockEngine.buildLegacySvArrays(20, true)
+                val cfg = readConfig()
+                val sv = GnssFastMockEngine.buildLegacySvArrays(
+                    cfg?.optInt("satellite_count", 20) ?: 20,
+                    cfg?.optBoolean("enable_jitter", true) ?: true
+                )
                 if (svMethod.parameterCount == 6) {
                     svMethod.invoke(listener, sv.count, sv.svidWithFlags, sv.cn0DbHz, sv.elevations, sv.azimuths, sv.carrierFrequencies)
                 } else {
@@ -2197,3 +2249,118 @@ private fun deriveConstellationTypes(svidWithFlags: IntArray): IntArray =
     } else {
         IntArray(svidWithFlags.size) { i -> (svidWithFlags[i] shr 4) and 0xF }
     }
+
+// =========================================================================
+// 9. 系统级 NMEA 派发改写（GnssNmeaProvider / GnssListenerMultiplexer 的
+//    onNmeaReceived 扇出点）：与 GNSS_STATUS_DISPATCH 同构的缺口——进程级
+//    NmeaRewrite 只覆盖 scope 内 App；真实芯片输出的 NMEA（RMC/GGA 含真实坐标）
+//    经系统派发链原样到达未勾选 App 与 uid=1000 内部组件。FIXES-2026-11-16
+//    "卫星模拟系统级补齐"遗留项。在扇出入口按句改写为模拟口径，改写不了
+//    （GSV 超出模拟星历 / 未知句型 / 内部失败）也绝不透传真实内容——扇出方法
+//    返回 void 无法整句丢弃，改为清空卫星行或同类型合成句兜底。
+// =========================================================================
+private val gnssNmeaRewriteLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+
+internal fun LocationHooker.hookGnssNmeaDispatch(classLoader: ClassLoader) {
+    // locate() 与 SvStatus 同样只用于状态侦察；实际 hook 遍历全部候选逐类挂载
+    SystemClassLocator.locate(
+        SystemComponent.GNSS_NMEA_DISPATCH,
+        classLoader,
+        serviceNames = listOf("location", "gnss")
+    )
+    val candidates = VendorRegistry.classCandidates(SystemComponent.GNSS_NMEA_DISPATCH)
+    var hookedMethods = 0
+    for (name in candidates) {
+        val clazz = XposedHelpers.findClassIfExists(name, classLoader) ?: continue
+        for (m in clazz.declaredMethods) {
+            if (m.name != "onNmeaReceived" && m.name != "handleNmeaMessage") continue
+            if (Modifier.isAbstract(m.modifiers) || m.isSynthetic) continue
+            try {
+                XposedHelpers.hookAllMethods(clazz, m.name) { chain, _ ->
+                    val config = readConfig()
+                    if (config == null || !config.optBoolean("active", false)) {
+                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                    }
+                    try {
+                        val outArgs = chain.args.toTypedArray()
+                        var rewritten = false
+                        for (i in outArgs.indices) {
+                            val sentence = outArgs[i] as? String ?: continue
+                            if (!sentence.startsWith("$")) continue
+                            outArgs[i] = rewriteSystemNmeaSentence(sentence, config)
+                            rewritten = true
+                        }
+                        if (rewritten && !gnssNmeaRewriteLogged.getAndSet(true)) {
+                            logLoc("[SysLoc] NMEA dispatch rewrite active: ${clazz.simpleName}.${m.name} (${m.parameterCount} params)")
+                        }
+                        return@hookAllMethods chain.proceed(outArgs)
+                    } catch (t: Throwable) {
+                        logLoc("[SysLoc] NMEA dispatch rewrite failed: $t")
+                        // 兜底也不能透传真实报文：全部 NMEA 句整句置空后再放行
+                        val blanked = chain.args.toTypedArray()
+                        for (i in blanked.indices) {
+                            val s = blanked[i] as? String ?: continue
+                            if (!s.startsWith("$")) continue
+                            blanked[i] = NmeaRewrite.blankGenericSentence(
+                                s.removePrefix("$").substringBefore("*").split(",")
+                            ) ?: ""
+                        }
+                        return@hookAllMethods chain.proceed(blanked)
+                    }
+                }
+                hookedMethods++
+                logLoc("[SysLoc] GnssNmea dispatch hooked: ${clazz.name}.${m.name} (${m.parameterCount} params)")
+            } catch (t: Throwable) {
+                logLoc("[SysLoc] hook ${m.name} on $name failed: $t")
+            }
+        }
+    }
+    if (hookedMethods > 0) {
+        logLoc("[SysLoc] hookGnssNmeaDispatch done: hookedMethods=$hookedMethods")
+    } else {
+        logLoc("[SysLoc] hookGnssNmeaDispatch: no onNmeaReceived/handleNmeaMessage found in ${candidates.joinToString()}")
+    }
+}
+
+/**
+ * 系统派发链的单句 NMEA 改写。 spoofNmeaMessage(failClosed) 覆盖 RMC/GGA/GLL/GSA/GSV；
+ * 返回 null（GSV 超出模拟星历 / 未知星座 / 未识别句型如 $GNGNS / 内部失败）时依次兜底：
+ * GSV 清空卫星行（保留句结构）→ 同类型合成句（与心跳 buildMockNmeaSentences 同源）→ 整句置空。
+ * 任何路径都不把真实坐标 / 真实星历放进系统派发链。
+ */
+private fun LocationHooker.rewriteSystemNmeaSentence(sentence: String, config: JSONObject): String {
+    val fields = sentence.removePrefix("$").substringBefore("*").split(",")
+    val type = fields.firstOrNull() ?: ""
+    val spoofed = try {
+        spoofNmeaMessage(sentence, failClosed = true)
+    } catch (t: Throwable) {
+        logLoc("[SysLoc] system NMEA rewrite failed for $type: $t")
+        null
+    }
+    if (spoofed != null) return spoofed
+    return try {
+        NmeaRewrite.blankGsvSentence(fields, config.optInt("satellite_count", 20))
+            ?: syntheticNmeaFallback(type, config)
+            ?: NmeaRewrite.blankGenericSentence(fields)
+            ?: ""
+    } catch (t: Throwable) {
+        logLoc("[SysLoc] system NMEA fallback failed for $type: $t")
+        NmeaRewrite.blankGenericSentence(fields) ?: ""
+    }
+}
+
+/** 同类型合成句兜底：从心跳的报文构造器取同句型的模拟句（RMC/GGA/GLL）。 */
+private fun LocationHooker.syntheticNmeaFallback(type: String, config: JSONObject): String? {
+    val wanted = type.uppercase().takeLast(3)
+    if (wanted != "RMC" && wanted != "GGA" && wanted != "GLL") return null
+    val motion = getCurrentSpoofedMotion("WGS-84") ?: return null
+    val sentences = buildMockNmeaSentences(
+        motion,
+        RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
+        getJitteredAccuracy(),
+        config
+    )
+    return sentences.firstOrNull { s ->
+        s.removePrefix("$").substringBefore(",").uppercase().endsWith(wanted)
+    }
+}

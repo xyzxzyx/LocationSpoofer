@@ -99,7 +99,7 @@ internal fun LocationHooker.createGpsStatusNmeaListenerProxy(
     return proxy
 }
 
-internal fun LocationHooker.spoofNmeaMessage(sentence: String): String? {
+internal fun LocationHooker.spoofNmeaMessage(sentence: String, failClosed: Boolean = false): String? {
     try {
         val config = readConfig() ?: return sentence
         if (!config.optBoolean("active", false)) return sentence
@@ -173,7 +173,12 @@ internal fun LocationHooker.spoofNmeaMessage(sentence: String): String? {
             if (!modified) return null // 允许丢弃消息
         }
 
-        if (!modified) return sentence
+        if (!modified) {
+            // failClosed（system_server 派发链）下，未识别的句型（如 $GNGNS、$PMTK 专有句）
+            // 也不能原样透传真实内容——返回 null 让调用方走清空 / 合成句兜底；
+            // App 进程代理保持 failOpen 原样返回（进程级输入已被系统派发改写过）
+            return if (failClosed) null else sentence
+        }
 
         val newMainPart = fields.joinToString(",")
         val newChecksum = calculateNmeaChecksum(newMainPart)
@@ -188,7 +193,7 @@ internal fun LocationHooker.spoofNmeaMessage(sentence: String): String? {
         return newMainPart + tail
     } catch (e: Exception) {
         XposedBridge.log(e)
-        return sentence
+        return if (failClosed) null else sentence
     }
 }
 

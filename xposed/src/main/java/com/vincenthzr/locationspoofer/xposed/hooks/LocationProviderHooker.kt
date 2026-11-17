@@ -438,10 +438,13 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                     )
                     try {
                         val extras = android.os.Bundle().apply {
-                            val satCount = config.optInt("satellite_count", 20)
+                            // 与 GnssStatus 引擎同口径（coerceIn 4~32），used_in_fix 不大于 visible。
+                            // 此前 used_in_fix 写 satCount.coerceAtLeast(12)：satellite_count=10 时
+                            // used_in_fix=12 > visible=10，物理不可能，SDK 交叉比对即露馅
+                            val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                             putInt("satellites", satCount)
                             putInt("satellites_in_view", satCount)
-                            putInt("satellites_used_in_fix", satCount.coerceAtLeast(12))
+                            putInt("satellites_used_in_fix", satCount)
                             putInt("satellites_visible", satCount)
                             putBoolean("mockLocation", false)
                         }

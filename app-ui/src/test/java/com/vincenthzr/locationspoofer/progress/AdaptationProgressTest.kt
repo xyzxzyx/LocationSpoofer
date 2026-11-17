@@ -34,7 +34,9 @@ class AdaptationProgressTest {
         assertEquals("OriginOS 6（Android 16）", vivo.verifiedVersions)
 
         val hyperOs = AdaptationProgress.findGlobalSystem(doc, RomFamily.HYPEROS_MIUI.progressKeywords)!!
-        assertEquals(AdaptationProgress.Status.UNVERIFIED, hyperOs.status)
+        // 2026-11-16 小米真机（Redmi K40 Gaming）日志核实系统级 hook 挂载，登记升级为 PARTIAL
+        assertEquals(AdaptationProgress.Status.PARTIAL, hyperOs.status)
+        assertEquals("HyperOS 4.0.5（Android 17）", hyperOs.verifiedVersions)
 
         for (family in RomFamily.entries) {
             val entry = AdaptationProgress.findGlobalSystem(doc, family.progressKeywords)

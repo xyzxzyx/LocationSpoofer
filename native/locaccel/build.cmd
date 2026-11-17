@@ -1,6 +1,9 @@
 @echo off
 REM Build liblocation_accel.so (arm64) from native/locaccel sources.
-REM Requires: Android NDK r27c at D:\dingwei\_dl\ndk\android-ndk-r27c
+REM Requires: Android NDK r27c. As of 2026-11-17 the extracted copy at
+REM D:\dingwei\_dl\ndk\ was deleted to reclaim space; re-extract the
+REM retained zip D:\dingwei\_dl\ndk-r27c.zip before building, then
+REM restore the path below (or point NDK at the new extract location).
 REM Output:  app\src\main\jniLibs\arm64-v8a\liblocation_accel.so
 REM NOTE: keep this file ASCII-only with CRLF line endings (cmd.exe batch).
 setlocal

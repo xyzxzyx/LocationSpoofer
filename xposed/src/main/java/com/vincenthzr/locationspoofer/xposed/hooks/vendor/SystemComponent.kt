@@ -47,6 +47,14 @@ enum class SystemComponent(val process: SystemProcess) {
      */
     GNSS_STATUS_DISPATCH(SystemProcess.SYSTEM_SERVER),
 
+    /**
+     * GNSS NMEA 派发层（GnssNmeaProvider / GnssListenerMultiplexer 的 onNmeaReceived 扇出点）：
+     * 真实芯片输出的 NMEA 报文（RMC/GGA 含真实坐标）经这里发给所有系统监听者——进程级
+     * NmeaRewrite 只覆盖 scope 内 App，未勾选 App 与 uid=1000 内部组件会原样收到真实报文。
+     * 与 GNSS_STATUS_DISPATCH 同构的缺口，在扇出入口整句改写（FIXES 2026-11-16 遗留项）。
+     */
+    GNSS_NMEA_DISPATCH(SystemProcess.SYSTEM_SERVER),
+
     /** WifiServiceImpl（Android 12+ 在 wifi APEX 里） */
     WIFI_SERVICE(SystemProcess.SYSTEM_SERVER),
 
