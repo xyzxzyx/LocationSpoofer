@@ -44,6 +44,34 @@ object SystemAccelNative {
         synchronized(this) {
             if (loaded) return true
             val tried = ArrayList<String>(8)
+            // 0. 先显式加载依赖 libshadowhook.so：dlopen 成功的库会把 SONAME 注册进
+            //    当前命名空间的 soinfo 链，随后 dlopen(liblocation_accel.so) 解析
+            //    DT_NEEDED "libshadowhook.so" 时按 SONAME 命中——不再依赖 namespace
+            //    的目录搜索（ColorOS 16 / PLR110 真机实证：clns-32 对 /data/app/.../lib、
+            //    /data/local/tmp、/data/local/tmp/isolated 的依赖查找全部失败）。
+            //    注意：shadowhook 的 JNI_OnLoad 要求 Java 侧存在
+            //    com.bytedance.shadowhook.ShadowHook 类（RegisterNatives 13 个方法），
+            //    模块 dex 里没有这个类 → JNI_OnLoad 返回 -1 → "JNI_OnLoad failed on a
+            //    previous attempt" 把失败缓存进 linker。规避方式：用 android_dlopen_ext
+            //    语义的 System.load 不可跳过 JNI_OnLoad，因此先注册桩类（ ShadowHookStubs
+            //    在 xposed 模块里随 dex 注入 system_server），再加载依赖。
+            ShadowHookStubs.ensureRegistered()
+            for (depPath in candidateDepPaths()) {
+                val f = File(depPath)
+                if (!f.isFile) {
+                    tried.add("$depPath: dep not found")
+                    continue
+                }
+                try {
+                    System.load(f.absolutePath)
+                    break
+                } catch (t: Throwable) {
+                    if (!t.message.isNullOrEmpty() && t.message!!.contains("already loaded")) {
+                        break
+                    }
+                    tried.add("dep ${f.absolutePath}: ${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
             // 1. 模块 ClassLoader 的库路径（so 被解压 + LSPosed 把 nativeLibraryDir 挂进命名空间时命中）
             try {
                 System.loadLibrary(LIB_NAME)
@@ -138,6 +166,48 @@ object SystemAccelNative {
             }
         } catch (t: Throwable) {
             tried.add("/data/app scan: ${t.javaClass.simpleName}: ${t.message}")
+        }
+        // 5. linker "unrestricted" 目录（ld.config.txt: dir.unrestricted = /data/local/tmp）：
+        //    system_server 的隔离命名空间对 /data/app 下的 so 不做依赖查找时（ColorOS 16 实证
+        //    clns-31 找不到同目录的 libshadowhook.so），把 liblocation_accel.so + libshadowhook.so
+        //    都放到 /data/local/tmp，该目录的命名空间按 [unrestricted] 配置（isolated=false）。
+        //    注意 System.load(依赖) 走 linker 全局命名空间解析 DT_NEEDED，两个 so 必须同在
+        //    一个可解析目录；root 部署命令见 dist 部署说明。
+        for (dir in arrayOf("/data/local/tmp", "/data/local/tmp/isolated")) {
+            out.add(File(dir, LIB_FILE).absolutePath)
+        }
+        return out.distinct()
+    }
+
+    /** 依赖库 libshadowhook.so 的候选路径（与 candidateLibPaths 同目录口径） */
+    private const val DEP_LIB = "libshadowhook.so"
+
+    private fun candidateDepPaths(): List<String> {
+        val out = ArrayList<String>(8)
+        val abis = arrayOf("arm64", "arm64-v8a")
+        try {
+            val cl = SystemAccelNative::class.java.classLoader ?: throw IllegalStateException("no classloader")
+            val pathList = Class.forName("dalvik.system.BaseDexClassLoader")
+                .getDeclaredField("pathList").apply { isAccessible = true }.get(cl)
+            val elements = pathList?.javaClass?.getDeclaredField("dexElements")
+                ?.apply { isAccessible = true }?.get(pathList) as? Array<Any>
+            if (elements != null) {
+                for (e in elements) {
+                    val p = e.javaClass.getDeclaredField("path").apply { isAccessible = true }.get(e) as? File ?: continue
+                    if (!p.isFile || !p.name.endsWith(".apk")) continue
+                    val apkDir = p.parentFile ?: continue
+                    for (abi in abis) out.add(File(File(apkDir, "lib/$abi"), DEP_LIB).absolutePath)
+                }
+            }
+        } catch (_: Throwable) {}
+        try {
+            val at = Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null)
+            val ctx = at?.javaClass?.getMethod("getSystemContext")?.invoke(at) as? android.content.Context
+            val dir = ctx?.packageManager?.getApplicationInfo(APP_PACKAGE_NAME, 0)?.nativeLibraryDir
+            if (!dir.isNullOrBlank()) out.add(File(dir, DEP_LIB).absolutePath)
+        } catch (_: Throwable) {}
+        for (dir in arrayOf("/data/local/tmp", "/data/local/tmp/isolated")) {
+            out.add(File(dir, DEP_LIB).absolutePath)
         }
         return out.distinct()
     }
