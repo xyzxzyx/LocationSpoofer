@@ -52,7 +52,7 @@
   【空间定位与物理仿真】       【无线电与传感器模拟】         【反检测套件】
   • 三地图引擎自由切换         • Wi-Fi 扫描与连接态伪装       • Xposed 堆栈调用帧清洗
   • WGS-84/GCJ-02/BD-09 自适应 • 2G-5G NR 蜂窝基站小区模拟   • ClassLoader 探测隔离
-  • Ornstein-Uhlenbeck 抖动    • BLE 蓝牙信标扫描过滤         • isFromMockProvider 抹除
+  • 确定性多频 GPS 漂移抖动    • BLE 蓝牙信标扫描过滤         • isFromMockProvider 抹除
   • 步态横向摇摆与高斯噪声     • WiGLE / OpenCellID 云端导入  • AppOps OP_MOCK_LOCATION 隐藏
   • 真实路网拟合与红绿灯停候   • 空间反距离加权 (IDW) 插值    • Settings.Secure 开关覆写
   • 悬浮窗遥控阻尼摇杆         • 步频与计步传感器联动         • MultiDex 动态 Class 拦截
@@ -118,9 +118,8 @@
 ### 5. 卫星矩阵与 NMEA 模拟
 * **GnssStatus 矩阵注入**：Hook 系统的 `GnssStatus`，卫星数由配置 `satellite_count`（4~32）决定，**GPS / 北斗 / GLONASS / Galileo 四星座轮转**布局（`GnssConstellationTable` 单源模板）——保证任意配置下 GPS 与北斗星座都非空（此前前 12 颗全北斗，只统计 GPS 星座的 App 会判"无 GPS 信号"）。注入 PRN、信噪比（CNR）、俯仰角、方位角，正确汇报 `usedInFix`。
 * **NMEA 语句流动态拼装与全句改写**（`NmeaRewrite`）：RMC/GGA/GLL 之外，GSA（PRN/DOP）与 GSV（可见卫星）也按模拟星座口径改写——此前 GSA/GSV 透传真实芯片数据，可反推真实位置且与伪造口径矛盾。句序超出模拟星历的整句丢弃。系统侧心跳统一从 `GnssConstellationTable` 构造 GGA/GSA/GSV，三处口径一致。
-* **系统级 GNSS 扇出重写**：Oplus 卫星面板等 uid=1000 内部组件与未勾选 App 的星历从 `GnssManagerService` 扇出点整批重写（`GNSS_STATUS_DISPATCH` / `GNSS_NMEA_DISPATCH` 组件）。
-* **卫星元数据保活注入**：派发 `Location` 对象时注入 `satellites` / `satellites_in_view` / `satellites_used_in_fix` 等 extras，全部走 `coerceIn(4, 32)` 与 GnssStatus/NMEA 同口径，`used_in_fix` 不超过 `visible`。GSA`, `$GPGSV` 语句并计算校验和（Checksum）输出。
-* **卫星元数据保活注入**：在向各大地图 SDK 派发 `Location` 对象时，强制在 `getExtras()` 中注入 `satellites=20`, `satellites_in_view=20`, `satellites_used_in_fix=18`，防止定位 SDK 判定无卫星搜星而丢弃 GPS 信号。
+* **系统级 GNSS 扇出重写**：Oplus 卫星面板等 uid=1000 内部组件与未勾选 App 的星历从 `GnssManagerService` / `GnssNmeaProvider` 扇出点整批重写（`GNSS_STATUS_DISPATCH` / `GNSS_NMEA_DISPATCH` 组件）。system_server 侧 NMEA 改写全程 fail-closed：句型无法识别或改写失败时整句置空，绝不透传真实芯片数据。
+* **卫星元数据保活注入**：向各地图 SDK 派发 `Location` 对象时，在 `getExtras()` 注入 `satellites` / `satellites_in_view` / `satellites_used_in_fix` / `satellites_visible` 四个同值键，数值取 `satellite_count` 配置（`coerceIn(4, 32)`），与 GnssStatus、NMEA 完全同口径——防止定位 SDK 判定无卫星搜星而丢弃 GPS 信号，也避免 App 交叉比对 extras 与 GnssStatus 得出矛盾。
 
 ### 6. 传感器与步频模拟
 * **进程内计步联动**：Hook `SensorManager`，接管 `Sensor.TYPE_STEP_COUNTER`（总步数）和 `Sensor.TYPE_STEP_DETECTOR`（单步脉冲），加速度计事件重写为步态合成波形（适配自计步的加固 SDK）。
@@ -149,6 +148,12 @@
 
 * 每个系统进程把「选中了哪个适配器、每个组件在哪层找到了哪个类、各方法挂了几个重载、部署异常」写成 `/data/system/locationspoofer_status.json`，App 内"运行模式与适配 → Hook 运行状态"直接展示——排查适配问题不再需要导出 logcat
 * `load_kind` 字段区分 initial / hot-reload（排查"装机后没生效"类问题的关键信号：热重载不替换已运行进程里的旧 dex，需重启框架）
+
+### 11. 卫星与基站口径统一（2026-11-17 修复）
+
+* **NMEA 全链同口径**：GSA（PRN/DOP）与 GSV（可见卫星）按模拟星座改写，句序超出模拟星历或句型无法识别时 fail-closed 兜底（GSV 保留结构整行置空、其余句型取同句型合成句、再失败整句置空），任何失败路径都不透传真实芯片数据；
+* **卫星计数三套口径清除**：伪造 `Location` extras 的卫星数不再硬编码 20/20/18，而是从 `satellite_count` 配置取值（`coerceIn(4, 32)`），四键同值写入，与 GnssStatus、NMEA、心跳兜底全链一致——`satellite_count=10` 时 App 交叉比对 extras、GnssStatus、NMEA 三个来源结果一致；
+* **MIUI 模糊定位出口对齐主链路**：小米"模糊定位"授权 App 的模糊位置 / 模糊基站出口补上调用方门控——目标 App 一律喂伪造数据（mock_cell=false 时基站置空抑制，不再透传真实小区），非目标 App 与系统内部组件透传真实数据，消除"目标 App 已被模拟 GPS 覆盖、真实基站却暴露真实城市"的矛盾。
 
 ---
 
@@ -247,8 +252,10 @@ git clone https://github.com/hub66613/LocationSpoofer.git
 ./gradlew assembleDebug
 ```
 
-本优化版使用仓库本地的 `local.keystore` 为 Debug / Release 签名；高德、百度、Google 地图
-Key 仍需在应用里按"设置 → 地图配置"自行填写（包名 `com.lili679280.locationspoofer`）。
+本仓库使用仓库根目录下的 `local.keystore` 为 Debug / Release 签名（该文件被 `.gitignore` 排除，
+不会随源码分发；干净克隆编译 Debug 时 Gradle 会生成默认调试签名，或按 `keystore.properties`
+的格式自行配置）。高德、百度、Google 地图 Key 仍需在应用里按"设置 → 地图配置"自行填写
+（包名 `com.lili679280.locationspoofer`）。
 适配范围与未验证项以 [ADAPTATION_PROGRESS.md](ADAPTATION_PROGRESS.md) 为准。
 
 ### 2. 权限与激活
@@ -261,6 +268,7 @@ Key 仍需在应用里按"设置 → 地图配置"自行填写（包名 `com.lil
 > [!NOTE]
 > **模拟范围**：本软件自己、电话 / 紧急服务和名单外的应用拿到的始终是真实 GPS。但谷歌地图要正常工作，Google Play 服务必须一起被模拟，
 > 而 Android 的"网络定位"和"融合定位"都由它计算——所以名单外的应用如果向 Google 要位置，拿到的仍是模拟位置。
+> （原生 Android 适配器已取消 GMS 豁免以覆盖上述场景；带自有定位融合服务的厂商系统是否同样取消，由各厂商适配器自行决定，以 [ADAPTATION_PROGRESS.md](ADAPTATION_PROGRESS.md) 实测记录为准。）
 
 ### 免 Root 模式
 LSPosed 模块没有生效时，软件自动使用免 Root 模式，通过系统开发者选项里的「模拟位置」接口工作；也可以在「设置 → 运行模式与适配」里强制使用。

@@ -178,7 +178,11 @@ internal object TargetProcessKeepAlive {
                 }.getOrDefault(0)
                 val type = if (manifestType != 0) manifestType
                 else android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                service.startForeground(NOTIFICATION_ID, notification, type)
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    service.startForeground(NOTIFICATION_ID, notification, type)
+                } else {
+                    throw first
+                }
             }
             promotionFailed.remove(service)
             promotedInstances[service] = clsName
