@@ -98,8 +98,11 @@ internal fun LocationHooker.hookCellEnvironment(
                         XposedBridge.logOpenCellId("getCellLocation returning GsmCellLocation lac=$lac cid=$cid")
                         return fakeLocation
                     } else {
-                        XposedBridge.logOpenCellId("getCellLocation returning null because mock_cell=false")
-                        return null
+                        // mock_cell=false 透传真实基站：真手机永远有基站，返回 null/空列表
+                        // 本身就是可检测的异常（"GPS 在校园、却查不到任何基站"）。真实基站
+                        // 坐标与伪造 GPS 的矛盾由系统侧 SystemTelephonyServiceHooker 按
+                        // isTarget 门控抑制——App 进程内不再重复清空。
+                        return chain.proceed(chain.args.toTypedArray())
                     }
                 } catch (e: Throwable) {
                     XposedBridge.logOpenCellId("getCellLocation failed: $e")
@@ -117,8 +120,9 @@ internal fun LocationHooker.hookCellEnvironment(
                         )
                         return fakeCells
                     } else {
-                        XposedBridge.logOpenCellId("getAllCellInfo returning empty because mock_cell=false")
-                        return java.util.ArrayList<Any>()
+                        // mock_cell=false 透传真实基站（理由同 getCellLocation：空列表本身
+                        // 是"手机没基站"的可检测异常；系统侧已按 isTarget 门控抑制真实基站）
+                        return chain.proceed(chain.args.toTypedArray())
                     }
                 } catch (e: Throwable) {
                     XposedBridge.logOpenCellId("getAllCellInfo build failed: $e")

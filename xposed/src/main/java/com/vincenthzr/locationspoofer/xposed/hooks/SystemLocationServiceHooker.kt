@@ -743,8 +743,11 @@ private fun LocationHooker.tryTargetProcessKeepAlive(config: JSONObject) {
 
         val cn = TargetProcessKeepAlive.pickService(pm, pkg, preferNonLocation = true)
         if (cn == null) {
-            // [INSTR-TEMP] pickService=null 是此前 0 条日志的头号嫌疑：留痕
-            if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: pickService($pkg)=null (no candidate passed type/targetSdk gate), skip")
+            // pickService=null：所有候选都是 location 类型 FGS（如 APSService/RunLocationService）。
+            // 从后台拉起 location FGS 后 startForeground 必被 while-in-use 校验拒绝（ColorOS 16
+            // 真机实锤：9 次 failed + 5 秒义务超时 → RemoteServiceException 崩掉目标 → 系统重启
+            // ServiceRecord → 崩溃循环），一票否决不再自启。
+            if (lastKaProbeSec % 10L == 0L) logLoc("[KeepAlive] probe: pickService($pkg)=null (no non-location candidate), skip")
             continue
         }
         val intent = android.content.Intent().setComponent(cn)

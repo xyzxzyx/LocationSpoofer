@@ -56,6 +56,12 @@ internal object TargetProcessKeepAlive {
     private val promotionFailed =
         java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Any, Boolean>())
 
+    /** 提升失败的"我们启动的"实例：onCreate 里立即 stopSelf 兑现 5 秒义务，
+     *  不等 onStartCommand（真机实锤：等 onStartCommand 分流的窗口里义务已超时，
+     *  RemoteServiceException 直接崩掉目标 App） */
+    private val selfStartPromotionFailed =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Any, Boolean>())
+
     /** 已成功提升的实例 -> 候选类名（teardown 撤回用；弱引用不阻止 GC） */
     private val promotedInstances = java.util.Collections.synchronizedMap(
         java.util.WeakHashMap<Any, String>()
@@ -81,15 +87,16 @@ internal object TargetProcessKeepAlive {
 
     /**
      * 选一个可提升的服务：组件存在，且（targetSdk ≥ 34 时）manifest 声明了 FGS 类型。
-     * [preferNonLocation] = true 优先非 location 类型（location 类型的 while-in-use 校验
-     * 依赖 App 的定位权限前台状态，从后台提升可能被拒）。
+     * 永远不选 location 类型（FGS_TYPE_LOCATION）：location FGS 的 while-in-use 校验依赖
+     * App 定位权限的前台状态，从后台拉起后 startForeground 必然被拒（真机实锤：ColorOS 16
+     * 上 9 次 "startForeground failed"，5 秒义务无人履行 → RemoteServiceException 崩掉
+     * 目标 App → 系统重启 ServiceRecord → 无限崩溃循环）。
      */
-    fun pickService(pm: android.content.pm.PackageManager, pkg: String, preferNonLocation: Boolean): android.content.ComponentName? {
+    fun pickService(pm: android.content.pm.PackageManager, pkg: String, @Suppress("UNUSED_PARAMETER") preferNonLocation: Boolean): android.content.ComponentName? {
         val targetSdk = runCatching {
             pm.getApplicationInfo(pkg, 0).targetSdkVersion
         }.getOrDefault(0)
         val typeRequired = targetSdk >= 34
-        var fallback: android.content.ComponentName? = null
         for (name in CANDIDATE_SERVICES) {
             val cls = if (name.startsWith(".")) pkg + name else name
             val cn = android.content.ComponentName(pkg, cls)
@@ -99,12 +106,11 @@ internal object TargetProcessKeepAlive {
                 f.getInt(si)
             }.getOrDefault(0)
             if (typeRequired && type == 0) continue
-            val isLocation = type and FGS_TYPE_LOCATION != 0
-            if (preferNonLocation && !isLocation) return cn
-            if (!preferNonLocation && isLocation) return cn
-            if (fallback == null) fallback = cn
+            // location 类型服务从后台提升必被拒（见 KDoc），一票否决
+            if (type and FGS_TYPE_LOCATION != 0) continue
+            return cn
         }
-        return fallback
+        return null
     }
 
     /**
@@ -156,9 +162,14 @@ internal object TargetProcessKeepAlive {
     private fun promoteCreatedService(serviceObj: Any?, pkg: String, clsName: String) {
         val service = serviceObj as? android.app.Service ?: return
         // 门控失败也登记：若是路径 B（我们 startService 的）实例，5 秒义务存在，
-        // onStartCommand 需要据此 stopSelf 清理；目标自身的实例没有义务，只清标记
+        // 立即 stopSelf 兑现义务（不等 onStartCommand——超时窗口只有 5 秒，曾实测
+        // 在分流前就 RemoteServiceException 崩掉目标）；目标自身的实例没有义务，只清标记
         if (!keepAliveApplicable(pkg)) {
             promotionFailed.add(service)
+            if (ourStarts.remove(service) == true) {
+                runCatching { service.stopSelf() }
+                XposedBridge.log("[KeepAlive] gate off on our-started $clsName; stopped immediately to clear FGS obligation")
+            }
             return
         }
         try {
@@ -185,12 +196,20 @@ internal object TargetProcessKeepAlive {
                 }
             }
             promotionFailed.remove(service)
+            selfStartPromotionFailed.remove(service)
             promotedInstances[service] = clsName
             promotedCount++
             XposedBridge.log("[KeepAlive] FGS promoted on $clsName for $pkg")
         } catch (t: Throwable) {
             promotionFailed.add(service)
             XposedBridge.log("[KeepAlive] startForeground failed on $clsName: ${t.javaClass.simpleName}: ${t.message?.take(120)}")
+            // 兜底：凡是"我们 startForegroundService 拉起的"实例，提升失败立即停掉自己，
+            // 兑现 5 秒义务——否则系统在超时后用 RemoteServiceException 崩掉目标 App
+            if (ourStarts.remove(service) == true) {
+                selfStartPromotionFailed.add(service)
+                runCatching { service.stopSelf() }
+                XposedBridge.log("[KeepAlive] promotion failed on our-started $clsName; stopped immediately to clear FGS obligation")
+            }
         }
     }
 
@@ -218,6 +237,14 @@ internal object TargetProcessKeepAlive {
      * 由 configWorker 每秒调用；15 秒退避 + 累计 3 次失败停手。
      */
     fun ensureForegroundViaSelfStart(app: android.app.Application, pkg: String) {
+        // 只在主进程触发。调用点传入的 pkg 已被 handleLoadPackage 剥掉 ":pushservice" 后缀，
+        // 不能再用 contains(":") 判定——真机实锤：pushservice 子进程也走到了这里，它拉起的
+        // APSService 义务由子进程承担，而提升 hook 装在主进程，义务无人履行。
+        val selfProcessName = runCatching {
+            java.io.File("/proc/self/cmdline").readText().trim('\u0000', ' ', '\n')
+        }.getOrDefault("")
+        if (selfProcessName.contains(":")) return
+        if (selfStartsInFlight) return
         if (promotedCount > 0) return
         if (!keepAliveApplicable(pkg)) return
         val now = System.currentTimeMillis()
@@ -228,6 +255,7 @@ internal object TargetProcessKeepAlive {
 
         val pm = app.packageManager
         val cn = pickService(pm, pkg, preferNonLocation = true) ?: return
+        selfStartsInFlight = true
         val intent = android.content.Intent().setComponent(cn)
             .setAction(ACTION_KEEPALIVE_START)
         val ok = runCatching {
@@ -237,6 +265,7 @@ internal object TargetProcessKeepAlive {
                 app.startService(intent)
             }
         }.isSuccess
+        selfStartsInFlight = false
         if (!ok) {
             selfStartFailures = fails + 1
             XposedBridge.log("[KeepAlive] self-start failed ($fails/3) on ${cn.className}")
@@ -247,6 +276,7 @@ internal object TargetProcessKeepAlive {
 
     @Volatile private var lastSelfStartAt = 0L
     @Volatile private var selfStartFailures = 0
+    @Volatile private var selfStartsInFlight = false
 
     const val ACTION_KEEPALIVE_START = "com.vincenthzr.locationspoofer.KEEPALIVE_START"
 
