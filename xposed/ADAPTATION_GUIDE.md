@@ -143,4 +143,4 @@ adb shell dumpsys package android      # 查看 framework 包的版本/签名信
 * [androidxref.com](http://androidxref.com/) — 另一个 AOSP 源码检索站，界面更轻量
 * [jadx](https://github.com/skylot/jadx) — Java/Kotlin 反编译工具，用于分析真机 framework/APEX jar
 * [Frida](https://frida.re/) — 动态插桩框架，适合运行时追踪调用栈
-* [LSPosed / libxposed API 文档](https://github.com/libxposed/api) — 本项目 Hook 层依赖的 API 101+ 规范
+* [LSPosed / libxposed API 文档](https://github.com/libxposed/api) — 本项目 Hook 层依赖的 API 102+ 规范

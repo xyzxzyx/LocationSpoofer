@@ -35,8 +35,8 @@
 ### 反馈缺陷 (Bug)
 
 在提交 Issue 前，请确认：
-* 检索 [已有的 Issues](https://github.com/liliwiki/LocationSpoofer/issues) 确保问题未被重复汇报。
-* 确保运行在支持的基础环境中（**Android 8.0+**、**KernelSU / APatch / Magisk**、**LSPosed API 101+**）。
+* 检索 [已有的 Issues](https://github.com/hub66613/LocationSpoofer/issues) 确保问题未被重复汇报。
+* 确保运行在支持的基础环境中（**Android 8.0+**、**KernelSU / APatch / Magisk**、**LSPosed API 102+**）。
 
 通过 **缺陷报告模板** 提交问题时，请尽可能提供详细信息：
 * **设备与环境**：Android 系统版本、机型 / ROM（如 HyperOS、LineageOS）、Root 方案（KernelSU/APatch/Magisk 及版本）、LSPosed 框架版本。
@@ -72,14 +72,14 @@
 
 ### 前置环境
 * **Android Studio**：Android Studio Hedgehog / Iguana / Jellyfish 或更新版本。
-* **JDK**：OpenJDK 17 或 OpenJDK 21。
+* **JDK**：OpenJDK 21（仓库用 `gradle/gradle-daemon-jvm.properties` 固定 daemon toolchain 为 21，其它版本会导致 Gradle 自动下载对应 toolchain）。
 * **Android SDK**：compileSdk `37`（minSdk `26`），Build Tools 版本由 AGP 自动匹配，无需手动指定。
-* **测试设备**：一台已 Root 并安装 **KernelSU / APatch / Magisk** 及 **LSPosed (API 101+)** 的实体测试机。
+* **测试设备**：一台已 Root 并安装 **KernelSU / APatch / Magisk** 及 **LSPosed (API 102+)** 的实体测试机。
 
 ### 编译构建
 ```bash
 # 克隆仓库
-git clone https://github.com/liliwiki/LocationSpoofer.git
+git clone https://github.com/hub66613/LocationSpoofer.git
 
 # 进入目录
 cd LocationSpoofer
@@ -114,7 +114,7 @@ LocationSpoofer 基于 **MVVM + Clean Architecture** 构建，代码按职责拆
 * **本地存储**：Room Database（SQLite，位于 `core-data`），涉及空间查询的部分需配备空间索引优化。
 * **Xposed Hook 核心层**：
   * 位于 `xposed` 模块的 `com.vincenthzr.locationspoofer.xposed` 包，入口类 `LocationHooker`；具体 Hook 实现按类型拆分在 `hooks/`（定位/GNSS/地图 SDK/计步/反检测）与 `hooks/network/`（Wi-Fi/基站/蓝牙/连接状态）两个子包，新增 Hook 时优先归类到已有子包，而不是堆到 `xposed` 根包或 `LocationHooker.kt` 里。
-  * 严格遵循 **LSPosed API 101+ / libxposed (Service 模式)** 规范。
+  * 严格遵循 **LSPosed API 102+ / libxposed (Service 模式)** 规范。
   * Hook 调用只读 `LocationHooker` 的内存配置缓存；框架通知、远程文件读取和 JSON 解码必须在配置接收线程处理，路线派发与系统服务重试由独立定时器执行。
   * 统一使用 libxposed 远程偏好 / 远程文件传递完整配置快照；大配置先完成独立文件写入再发布指针。保留最新期望状态，发布失败与重连时重试。不要恢复公共配置文件、主线程 IPC 或自定义 SELinux 授权。
   * MultiDex 兼容安全性：通过动态 ClassLoader 拦截定位组件，并通过 `/proc/self/cmdline` 锁定宿主进程主包名，避免插件或内嵌 Webview 破坏全局上下文。
@@ -127,7 +127,7 @@ LocationSpoofer 基于 **MVVM + Clean Architecture** 构建，代码按职责拆
 * **注释风格**：项目里的注释绝大多数是中文，且以解释"为什么这么写"（隐藏约束、踩过的坑、看似多余实则必要的判断）为主，而不是复述代码在做什么。例如解释为什么用某个 SELinux 属性而不是逐个枚举、为什么某个判断顺序不能颠倒、为什么用高斯噪声而不是确定性正弦波。新增注释时按这个标准自问：如果删掉这行注释，读者会不会因为看不出背后的原因而在后续修改时踩坑？会才写，纯复述代码在做什么的注释不要加。
 * **`app-ui/ui/` 包结构**：`components/`（跨页面复用的弹窗与控件）、`components/map/`（各地图引擎适配器）、`liquid/`（自研液态玻璃组件）、`theme/`（配色与主题）、`screen/`（各个独立页面）；页面自身逻辑复杂时在 `screen/` 下按功能开子包（如 `screen/managedata/`、`screen/settings/`、`screen/tabs/`），把该页面专属的子组件、对话框、UI State 都收进对应子包，不要平铺在 `screen/` 根目录。
 * **静态检查**：目前项目**没有配置** ktlint / detekt 等静态检查工具，代码风格仅靠人工 Review 把关，请提交前自行对照本文档与现有代码风格检查，而不是等 CI 报错。
-* **多语言资源**：`app-ui` 与 `service` 下的 `res/values`（默认）实际是**英文**字符串，`values-zh` 才是中文翻译，`values-ar` 是阿拉伯语翻译（目前落后于前两者，缺失的字符串会自动回退到默认英文）。新增界面文案时，请先在 `values/strings.xml` 加英文原文，再补 `values-zh/strings.xml` 的中文翻译；只改中文而漏改默认英文资源是常见疏漏，请特别注意。
+* **多语言资源**：`app-ui` 与 `service` 下的 `res/values`（默认）实际是**英文**字符串，`values-zh` 才是中文翻译。新增界面文案时，请先在 `values/strings.xml` 加英文原文，再补 `values-zh/strings.xml` 的中文翻译；只改中文而漏改默认英文资源是常见疏漏，请特别注意。
 
 ---
 
@@ -153,7 +153,7 @@ LocationSpoofer 基于 **MVVM + Clean Architecture** 构建，代码按职责拆
 ```
 feat(hook): 增加对次级 MultiDex 动态定位监听器的挂钩支持
 fix(coords): 修复百度地图渲染图层坐标系偏移问题
-docs: 更新 README 中关于 LSPosed API 101+ 的规范描述
+docs: 更新 README 中关于 LSPosed API 102+ 的规范描述
 ```
 
 ---

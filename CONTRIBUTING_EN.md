@@ -35,8 +35,8 @@ This project and everyone participating in it is governed by the [LocationSpoofe
 ### Reporting Bugs
 
 Before creating a bug report, please:
-* Check the [existing Issues](https://github.com/liliwiki/LocationSpoofer/issues) to ensure the problem hasn't already been reported.
-* Ensure you are running a supported environment (**Android 8.0+**, **KernelSU / APatch / Magisk**, **LSPosed API 101+**).
+* Check the [existing Issues](https://github.com/hub66613/LocationSpoofer/issues) to ensure the problem hasn't already been reported.
+* Ensure you are running a supported environment (**Android 8.0+**, **KernelSU / APatch / Magisk**, **LSPosed API 102+**).
 
 When filing a bug report via the **Bug Report Template**, please provide:
 * **Device & Environment**: Android OS version, ROM/device model, Root solution (KernelSU/APatch/Magisk version), LSPosed/libxposed version.
@@ -72,14 +72,14 @@ Feature requests are welcome! When opening an issue via the **Feature Request Te
 
 ### Prerequisites
 * **Android Studio**: Android Studio Hedgehog / Iguana / Jellyfish or newer.
-* **JDK**: OpenJDK 17 or OpenJDK 21.
+* **JDK**: OpenJDK 21 (the repo pins the Gradle daemon toolchain to 21 via `gradle/gradle-daemon-jvm.properties`; other versions make Gradle auto-download a matching toolchain).
 * **Android SDK**: compileSdk `37` (minSdk `26`); Build Tools version is resolved automatically by AGP, no need to pin it manually.
-* **Testing Device**: A rooted device with **KernelSU / APatch / Magisk** and **LSPosed (API 101+)** installed.
+* **Testing Device**: A rooted device with **KernelSU / APatch / Magisk** and **LSPosed (API 102+)** installed.
 
 ### Building
 ```bash
 # Clone the repository
-git clone https://github.com/liliwiki/LocationSpoofer.git
+git clone https://github.com/hub66613/LocationSpoofer.git
 
 # Open directory
 cd LocationSpoofer
@@ -114,7 +114,7 @@ Before adding new code, decide which module it belongs in: pure business logic/p
 * **Database**: Room Database (in `core-data`) with spatial index optimizations.
 * **Xposed Hook Layer**:
   * Lives in the `xposed` module's `com.vincenthzr.locationspoofer.xposed` package, entry class `LocationHooker`; concrete hooks are split by category across `hooks/` (location/GNSS/map SDKs/steps/anti-detection) and `hooks/network/` (Wi-Fi/cell/Bluetooth/connectivity) — file new hooks into the matching existing subpackage rather than piling them into the `xposed` root package or `LocationHooker.kt`.
-  * Adheres to **LSPosed API 101+ / libxposed (Service mode)** specifications.
+  * Adheres to **LSPosed API 102+ / libxposed (Service mode)** specifications.
   * Hook calls only read the memory configuration cache. Framework notifications, remote file reads, and JSON decoding belong in the configuration receiver; motion delivery and service discovery use a separate timer.
   * Configuration uses libxposed remote preferences/files for complete snapshots. Finish immutable large-payload files before publishing their pointers. Retain the latest desired state for retries and reconnection. Do not reintroduce public config files, IPC in hook calls, or custom SELinux grants.
   * MultiDex safety: Dynamic ClassLoader hooking locked to the host package via `/proc/self/cmdline`.
@@ -127,7 +127,7 @@ Before adding new code, decide which module it belongs in: pure business logic/p
 * **Comment style**: comments in this codebase are overwhelmingly Chinese and overwhelmingly explain *why* something is written the way it is (a hidden constraint, a bug once hit, a check that looks redundant but isn't) rather than restating what the code does — e.g. why a specific SELinux attribute is used instead of enumerating variants one by one, why a check's ordering can't be swapped, why Gaussian noise is used instead of a deterministic sine wave. Before adding a comment, ask: if this line were deleted, would a future reader miss the underlying reason and risk breaking it again? If yes, write it; a comment that only restates what the code already says should not be added.
 * **`app-ui/ui/` package layout**: `components/` (dialogs/widgets reused across screens), `components/map/` (per-map-engine adapters), `liquid/` (the custom Liquid Glass kit), `theme/` (colors/theming), `screen/` (individual screens); when a screen's own logic grows complex, open a subpackage under `screen/` for it (e.g. `screen/managedata/`, `screen/settings/`, `screen/tabs/`) and keep that screen's own sub-components, dialogs, and UI state inside it rather than flattening everything into the `screen/` root.
 * **Static analysis**: the project currently has **no** ktlint/detekt or similar linting configured — style is enforced by manual review only, so check your changes against this document and the existing code style before submitting rather than waiting on CI to flag it.
-* **Localization resources**: the default `res/values/strings.xml` under `app-ui` and `service` is actually **English**; `values-zh` holds the Chinese translation and `values-ar` the Arabic one (currently behind the other two — missing strings fall back to the English default automatically). When adding new UI copy, add the English original to `values/strings.xml` first, then the Chinese translation to `values-zh/strings.xml`. Updating only the Chinese translation and forgetting the default English resource is a common oversight — watch for it.
+* **Localization resources**: the default `res/values/strings.xml` under `app-ui` and `service` is actually **English**; `values-zh` holds the Chinese translation. When adding new UI copy, add the English original to `values/strings.xml` first, then the Chinese translation to `values-zh/strings.xml`. Updating only the Chinese translation and forgetting the default English resource is a common oversight — watch for it.
 
 ---
 
@@ -153,7 +153,7 @@ We follow the [Conventional Commits](https://www.conventionalcommits.org/) speci
 ```
 feat(hook): add support for dynamic MultiDex location listener hooking
 fix(coords): resolve coordinate shift on Baidu Map rendering layer
-docs: update README with API 101+ specifications
+docs: update README with API 102+ specifications
 ```
 
 ---
