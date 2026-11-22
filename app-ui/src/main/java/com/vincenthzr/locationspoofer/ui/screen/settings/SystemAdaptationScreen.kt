@@ -51,6 +51,7 @@ import com.vincenthzr.locationspoofer.viewmodel.dismissRootSetupTestResult
 import com.vincenthzr.locationspoofer.viewmodel.requestRestartHookedApps
 import com.vincenthzr.locationspoofer.viewmodel.testRootSetup
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 
@@ -61,8 +62,16 @@ class AdaptationState(
     private val hookStatusRepository: HookStatusRepository,
     private val scope: CoroutineScope
 ) {
-    // 主界面一启动就创建了这个对象，文档等第一次打开页面时才读
-    val document by lazy { AdaptationProgressSource(context).local() }
+    // 主界面一启动就创建这个对象；文档改在 IO 线程异步加载（原 lazy 首次访问在组合期主线程做磁盘 IO），
+    // 加载完成前为 null：适配卡片按“未验证”占位，完整进度页显示加载态
+    var document by mutableStateOf<AdaptationProgressSource.Document?>(null)
+        private set
+    private val adaptationProgressSource = AdaptationProgressSource(context)
+
+    init {
+        // 有 companion @Volatile 缓存，正常只有首次真的读 assets；只在页面首次打开时加载一次
+        scope.launch(Dispatchers.IO) { document = adaptationProgressSource.local() }
+    }
 
     // 全局方案：各系统进程写出的 Hook 运行状态报告
     var hookReports by mutableStateOf<Map<String, HookStatusReport?>>(emptyMap())
@@ -104,8 +113,10 @@ fun SystemAdaptationScreen(
     val restartHookedAppsDoneTemplate = stringResource(R.string.restart_hooked_apps_done)
     val hookReports = state.hookReports
     val hookLoading = state.hookLoading
-    LaunchedEffect(Unit) {
-        state.refreshHookStatus()
+    // mock 模式下 hookReports 无处显示，不要每次进页都拉起 su 进程读 Root 状态；
+    // key 到模式而不是只在首次组合判断：页面停留期间切换强制免 Root 开关（mock → root）后自动补一次刷新
+    LaunchedEffect(uiState.isMockMode) {
+        if (!uiState.isMockMode) state.refreshHookStatus()
     }
 
     // 从开发者选项回来时重新检查是否已被选为模拟位置信息应用
@@ -184,7 +195,8 @@ fun SystemAdaptationScreen(
                     }
                 }
 
-                DeviceAdaptationCard(state.document.markdown)
+                // 文档异步加载，未就绪时 findGlobalSystem 找不到表格，卡片按“未验证”占位
+                DeviceAdaptationCard(state.document?.markdown ?: "")
 
                 // 运行检测：原"Root 方案"页里真正有用的两个操作搬到这里（Root 方案选择本身不影响任何功能，已删除）
                 MiuixCard(

@@ -62,6 +62,8 @@ fun FeaturesTab(
     val exportFailedText = stringResource(R.string.export_failed)
     val importParseFailedText = stringResource(R.string.import_parse_failed)
     val importMergeSuccessText = stringResource(R.string.import_merge_success)
+    // 导入改写 Google Key 时的重启提示（Places 仅进程启动期初始化，B21-F1）
+    val keyRestartHintText = stringResource(R.string.restart_required_hint)
 
     // 导出：先让用户选内容，再拉起系统选择器（SAF 必须在拉起前就知道要写什么）
     var exportCounts by remember { mutableStateOf<ImportExportCounts?>(null) }
@@ -133,12 +135,21 @@ fun FeaturesTab(
             ),
             onConfirm = { selection ->
                 pendingImportPackage = null
-                viewModel.applyImportPackage(pkg, selection) {
+                // 按回调成败分别提示：不再无条件弹"导入合并成功"（B14-F2/B17-F1）；
+                // 导入改写了 Google Key 时补发重启提示（B21-F1）
+                viewModel.applyImportPackage(pkg, selection) { success, googleKeyChanged ->
                     Toast.makeText(
-                    context,
-                    importMergeSuccessText,
-                    Toast.LENGTH_SHORT
-                ).show()
+                        context,
+                        if (success) importMergeSuccessText else importParseFailedText,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    if (success && googleKeyChanged) {
+                        Toast.makeText(
+                            context,
+                            keyRestartHintText,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             },
             onDismiss = { pendingImportPackage = null }

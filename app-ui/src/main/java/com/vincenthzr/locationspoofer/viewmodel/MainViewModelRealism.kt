@@ -45,7 +45,10 @@ internal fun MainViewModel.deleteGaitTemplate() {
 
 /** 切换运行模式；模拟进行中不能切换，两种模式的启停方式不同 */
 internal fun MainViewModel.setForceMockMode(enabled: Boolean) {
-    if (_uiState.value.isSpoofingActive) {
+    // 与 stopSpoofing 相同的三处判断：进程重建后 initialize 的 IO 协程完成前，会话在跑但
+    // UI 状态尚未恢复（isSpoofingActive == false），仅看 UI 状态会击穿本拦截
+    val running = _uiState.value.isSpoofingActive || settingsRepository.isSpoofingActive || motionController.state.value.active
+    if (running) {
         android.widget.Toast.makeText(
             context, context.getString(com.vincenthzr.locationspoofer.ui.R.string.run_mode_stop_first), android.widget.Toast.LENGTH_SHORT
         ).show()

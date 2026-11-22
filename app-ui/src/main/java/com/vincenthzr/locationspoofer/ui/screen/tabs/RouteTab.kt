@@ -127,29 +127,39 @@ fun RouteTab(
     val isManual = uiState.routeRunMode == RouteRunMode.MANUAL
     val routePoints = uiState.routePoints
 
+    var searchRequestSeq by remember { mutableStateOf(0L) }
+
     val submitSearch: () -> Unit = {
         focusManager.clearFocus()
         keyboardController?.hide()
-        if (uiState.searchMode == SearchMode.LOCAL) {
+        // 记录请求序号：回调先比对序号再写结果，过期响应（用户已改关键字/再次搜索）直接丢弃
+        val mySeq = ++searchRequestSeq
+        val keyword = searchQuery
+        val mode = uiState.searchMode
+        if (mode == SearchMode.LOCAL) {
             coroutineScope.launch {
                 val results = viewModel.performLocalSearch()
-                searchResults = results
-                showSearchResults = results.isNotEmpty()
-                if (results.isEmpty()) {
-                    Toast.makeText(context, context.getString(R.string.no_matching_local_data), Toast.LENGTH_SHORT).show()
+                if (searchRequestSeq == mySeq) {
+                    searchResults = results
+                    showSearchResults = results.isNotEmpty()
+                    if (results.isEmpty()) {
+                        Toast.makeText(context, context.getString(R.string.no_matching_local_data), Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
-        } else if (searchQuery.isNotBlank()) {
+        } else if (keyword.isNotBlank()) {
             performPoiSearch(
                 context = context,
                 mapEngine = uiState.effectiveMapEngine,
-                keyword = searchQuery,
+                keyword = keyword,
                 isDomestic = isDomestic
-            ) { r ->
-                searchResults = r
-                showSearchResults = r.isNotEmpty()
-                if (r.isEmpty()) {
-                    Toast.makeText(context, context.getString(R.string.no_search_results), Toast.LENGTH_SHORT).show()
+            ) { r, requestKeyword ->
+                if (searchRequestSeq == mySeq && searchQuery == requestKeyword) {
+                    searchResults = r
+                    showSearchResults = r.isNotEmpty()
+                    if (r.isEmpty()) {
+                        Toast.makeText(context, context.getString(R.string.no_search_results), Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -178,8 +188,23 @@ fun RouteTab(
     }
 
     val manageDataList = manageDataViewModel.uiState.collectAsState().value.dataList
+    // 覆盖层绘制与 DB 流解耦：持续采集期间每 ~10s 一次 DB 写（MainViewModelSpoofing.saveEnvironmentData
+    // + delay(10_000)），复用 20m 内已有点时 EnvironmentDao.findOrCreateCollectionLocation 只
+    // updateCollectionTimestamp，Room Flow 仍会带着新 timestamp 重发同一批点。若直接以
+    // manageDataList 作 LaunchedEffect key，Route 页停留时 effect 体每 ~10s 重跑一次：
+    // map.clear() 后全量重建 ≤180 个覆盖圆、路线 polyline 与全部标记，大数据量下反复整绘造成卡顿/闪烁。
+    // 这里改用"点 id+坐标"的稳定摘要作 key：timestamp-only 更新不改变摘要、effect 不重跑，
+    // 仅真实新增/删除/移动采集点（id 或坐标变化）才触发整绘（覆盖圆只由 id+坐标决定，
+    // 见 MapCoverageHelper.drawCoverage，故未重跑期间已画的覆盖圆依然有效）。
+    // 单点摘要先排序再拼接，与列表顺序无关（timestamp 更新可能引起查询重排序）。
+    val manageDataDigest = remember(manageDataList) {
+        manageDataList
+            .map { "${it.location.id}:${it.location.lat},${it.location.lng}" }
+            .sorted()
+            .joinToString("|")
+    }
     var liveMarker by remember { mutableStateOf<AppMapMarker?>(null) }
-    LaunchedEffect(routePoints, mapController, manageDataList, isActive, collectionRoutes, uiState.selectedCollectionRouteId) {
+    LaunchedEffect(routePoints, mapController, manageDataDigest, isActive, collectionRoutes, uiState.selectedCollectionRouteId) {
         if (!isActive) return@LaunchedEffect
         val map = mapController ?: return@LaunchedEffect
         map.clear()
@@ -488,7 +513,12 @@ fun RouteTab(
                         viewModel.restartSelectingPoints()
                     },
                     onSaveRoute = { showSaveRouteDialog = true },
-                    onStartPlanning = { viewModel.prepareRouteSimulationOptions { showConfigDialog = true } },
+                    onStartPlanning = {
+                        // 拉取中禁用入口（UI 兜底；VM 层 prepareRouteSimulationOptions 亦有 isFetchingRoute 守卫）
+                        if (!uiState.isFetchingRoute) {
+                            viewModel.prepareRouteSimulationOptions { showConfigDialog = true }
+                        }
+                    },
                     onStopRoute = {
                         viewModel.stopRoutePlanning()
                     },
@@ -639,6 +669,15 @@ fun RouteTab(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                // pointerInput 消费所有指针事件：拉取期间"开始模拟/保存路线/重新选点"不可点穿，
+                // 防止半初始化状态被再次触发。awaitPointerEventScope 是 PointerInputScope 成员
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent().changes.forEach { it.consume() }
+                        }
+                    }
+                }
                 .background(Color.Black.copy(alpha = 0.35f)),
             contentAlignment = Alignment.Center
         ) {

@@ -22,7 +22,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -55,14 +54,6 @@ fun MotionRealismScreen(
     isDark: Boolean = isAppInDarkTheme(),
     onClose: () -> Unit
 ) {
-    // 录制时手机放进口袋，保持屏幕常亮，避免熄屏后传感器数据中断
-    val recording = uiState.gaitRecording
-    val keepAwake = recording is GaitRecordingState.Countdown || recording is GaitRecordingState.Recording
-    val view = LocalView.current
-    DisposableEffect(keepAwake) {
-        view.keepScreenOn = keepAwake
-        onDispose { view.keepScreenOn = false }
-    }
 
     Box(
         modifier = Modifier

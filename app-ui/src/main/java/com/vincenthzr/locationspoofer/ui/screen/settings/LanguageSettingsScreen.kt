@@ -1,6 +1,5 @@
 package com.vincenthzr.locationspoofer.ui.screen.settings
 
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import com.vincenthzr.locationspoofer.ui.theme.isAppInDarkTheme
@@ -27,7 +26,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.os.LocaleListCompat
 import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.data.model.AppState
 import com.vincenthzr.locationspoofer.ui.screen.LANGUAGES
@@ -171,10 +169,10 @@ fun LanguageSettingsScreen(
                                             shape = RoundedCornerShape(12.dp)
                                         )
                                         .noRippleClickable {
+                                            // 语言持久化由 settingsRepository 驱动，attachBaseContext
+                                            // 在下次启动时应用（B7-F2/B7-F3）：宿主是 ComponentActivity 时
+                                            // AppCompatDelegate.setApplicationLocales 必然空操作，调用已删除
                                             viewModel.selectLanguage(lang.code)
-                                            AppCompatDelegate.setApplicationLocales(
-                                                LocaleListCompat.forLanguageTags(lang.code)
-                                            )
                                         }
                                         .padding(horizontal = 14.dp, vertical = 12.dp)
                                 ) {

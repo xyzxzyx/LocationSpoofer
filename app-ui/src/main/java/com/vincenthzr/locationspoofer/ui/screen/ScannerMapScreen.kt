@@ -55,13 +55,27 @@ fun ScannerMapScreen(
     val context = LocalContext.current
     var mapController by remember { mutableStateOf<AppMapController?>(null) }
     var showMapTypeDialog by remember { mutableStateOf(false) }
-    val environmentLocations by viewModel.environmentLocations.collectAsState()
+    val environmentRecords by viewModel.environmentRecords.collectAsState()
     val collectionRoutes by viewModel.collectionRoutes.collectAsState()
-    val locations = remember(environmentLocations) { environmentLocations.map { it.location }.filter { it.collectionRouteId == null } }
+    // B23-F3：覆盖层只需主记录行（轻量全量 Flow），不再为了 map { it.location } 常驻整库设备图
+    val locations = environmentRecords
 
-    // 进入页面时主动尝试刷新一次真实 GPS 定位
+    // 组合存活守卫（B8-F2）：fetchCurrentLocation 跑在 viewModelScope，回调闭包不随本界面退出而取消；
+    // 原生定位回退的 CancellationSignal 也不随界面取消，AMap onMapLoaded 监听同样不会清除。
+    // 退出后晚到的 onMapReady/定位回调若不拦截，会对已 destroy 的 controller 调 moveCamera/animateCamera。
+    var isScreenActive by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        onDispose {
+            isScreenActive = false
+            mapController = null
+        }
+    }
+
+    // 进入页面时静默获取一次真实 GPS 定位：updateInputs=false 只回调不写坐标输入框，
+    // 避免覆盖用户手动输入/收藏点/采集点选定的模拟目标坐标（B8-F1/B8-F3），回调仅用于移动相机
     LaunchedEffect(Unit) {
-        viewModel.fetchCurrentLocation(context) { lat, lng ->
+        viewModel.fetchCurrentLocation(context, updateInputs = false) { lat, lng ->
+            if (!isScreenActive) return@fetchCurrentLocation
             mapController?.animateCamera(lat, lng, 16.5f)
         }
     }
@@ -100,6 +114,8 @@ fun ScannerMapScreen(
             isDomestic = viewModel.isDomesticEnvironment(),
             modifier = Modifier.fillMaxSize(),
             onMapReady = { controller ->
+                // 退出后晚到的 onMapReady：不重新赋值 mapController，也不对已销毁 controller 调 moveCamera
+                if (!isScreenActive) return@AppMapView
                 mapController = controller
                 controller.disableUiControls()
                 // 地图加载就绪后立即聚焦到当前位置

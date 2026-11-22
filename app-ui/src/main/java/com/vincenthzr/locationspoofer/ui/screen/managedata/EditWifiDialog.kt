@@ -27,7 +27,6 @@ import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
 import com.vincenthzr.locationspoofer.ui.theme.AccentGreen
 import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
-import java.util.Locale
 
 @Composable
 fun EditWifiDialog(
@@ -42,7 +41,9 @@ fun EditWifiDialog(
         capabilities: String,
         vendor: String,
         isConnected: Boolean,
-        isDesignated: Boolean
+        isDesignated: Boolean,
+        /** 编辑时的原 BSSID（新建为 null）：键变更时由下游按原键删旧写新，避免反查不到旧条目留孤儿行 */
+        initialBssid: String?
     ) -> Unit
 ) {
     val isEdit = initialItem != null
@@ -54,6 +55,17 @@ fun EditWifiDialog(
     var vendor by remember { mutableStateOf(initialItem?.vendor ?: "") }
     var isConnected by remember { mutableStateOf(initialItem?.isConnected ?: false) }
     var isDesignated by remember { mutableStateOf(initialItem?.isDesignated ?: true) }
+
+    // BSSID 校验：XX:XX:XX:XX:XX:XX 十六进制（或 12 位连续十六进制自动补冒号）；非法禁用保存
+    val bssidNormalized = remember(bssid) {
+        val hex = bssid.trim().replace(":", "").replace("-", "")
+        if (hex.length == 12 && hex.all { it.isDigit() || it in 'A'..'F' || it in 'a'..'f' }) {
+            hex.chunked(2).joinToString(":")
+        } else null
+    }
+    val bssidValid = bssidNormalized != null
+    val macHint = stringResource(R.string.wifi_bssid_invalid)
+    val emptyBssidHint = stringResource(R.string.wifi_bssid_empty)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -188,7 +200,7 @@ fun EditWifiDialog(
                             onValueChange = { bssid = it.uppercase() },
                             textStyle = TextStyle(
                                 fontSize = 14.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = if (bssid.isNotBlank() && !bssidValid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.Medium
                             ),
                             singleLine = true,
@@ -204,6 +216,23 @@ fun EditWifiDialog(
                                 inner()
                             }
                         )
+                        if (bssid.isNotBlank() && !bssidValid) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = macHint,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        // 空白 BSSID：保存按钮置灰，就地提示必填，不再随机生成 MAC 兜底（B10-F4）
+                        if (bssid.isBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = emptyBssidHint,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                            )
+                        }
                     }
 
                     // 信号强度 RSSI
@@ -228,7 +257,13 @@ fun EditWifiDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf(-40 to "-40 极强", -55 to "-55 良好", -70 to "-70 一般", -85 to "-85 微弱").forEach { (lvl, lbl) ->
+                            // RSSI 档位文案抽成字符串资源（B9-F5）
+                            listOf(
+                                -40 to stringResource(R.string.signal_strength_very_strong, -40),
+                                -55 to stringResource(R.string.signal_strength_good, -55),
+                                -70 to stringResource(R.string.signal_strength_fair, -70),
+                                -85 to stringResource(R.string.signal_strength_weak, -85)
+                            ).forEach { (lvl, lbl) ->
                                 val isChosen = level == lvl
                                 Box(
                                     modifier = Modifier
@@ -421,10 +456,11 @@ fun EditWifiDialog(
 
                     Button(
                         onClick = {
-                            val finalBssid = bssid.ifBlank {
-                                String.format(Locale.US, "02:00:00:%02X:%02X:%02X", (0..255).random(), (0..255).random(), (0..255).random())
-                            }
-                            val finalSsid = ssid.ifBlank { "Mock_WiFi" }
+                            // 校验失败不保存；非法输入不再静默生成随机 MAC
+                            if (!bssidValid) return@Button
+                            val finalBssid = bssidNormalized!!
+                            // 随机 SSID 兜底只允许新建；编辑时空 SSID 不再另起新条目
+                            val finalSsid = ssid.ifBlank { if (isEdit) (initialItem?.ssid ?: "Mock_WiFi") else "Mock_WiFi" }
                             onSave(
                                 finalBssid,
                                 finalSsid,
@@ -433,11 +469,17 @@ fun EditWifiDialog(
                                 capabilities,
                                 vendor,
                                 isConnected,
-                                isDesignated
+                                isDesignated,
+                                // 原键始终随保存回传（即使未改键），由下游判重；新建时为 null
+                                initialItem?.bssid
                             )
                         },
+                        enabled = bssidValid,
                         shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentBlue,
+                            disabledContainerColor = AccentBlue.copy(alpha = 0.35f)
+                        ),
                         modifier = Modifier
                             .weight(1.3f)
                             .height(42.dp)

@@ -37,12 +37,34 @@ import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 private val StateRed = Color(0xFFE5534B)
 private val StateGray = Color(0xFF8B949E)
 
-/** 本次开机的时间点，早于它写出的报告说明本次开机模块没有在该进程里生效 */
+/** stale 判定的宽容窗口：只能吸收修正量不超过它的墙钟校时（如 NTP 向前大步对时），更大的步进仍会误判 */
+private const val STALE_GRACE_MS = 120_000L
+
+/**
+ * 本次开机时间点的估算值：墙钟 − 开机以来流逝的时长。
+ *
+ * 这是估算值，含墙钟校时误差：模块（xposed diagnostics/HookStatus）用墙钟写报告的 updated_at，
+ * 开机后校时可能把墙钟向前大幅修正，使刚写的报告反而早于本估算值。因此 stale 比较不走本值，
+ * 统一走 [staleCutoffMs]。
+ */
 internal fun bootTimeMs(): Long = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime()
+
+/**
+ * stale 判定的统一比较基准：[bootTimeMs] 再前推 [STALE_GRACE_MS] 的宽容窗口。
+ *
+ * 背景：开机后 NTP 向前大步校时会让本次开机刚写的报告早于 [bootTimeMs] 的估算值，被误判为
+ * 上次开机的旧报告（hook_status_stale），而刷新链路只 root 读文件、不触发模块重写，误判会持续
+ * 到下一次事件驱动写入。
+ *
+ * 已知局限：宽容窗口只能覆盖修正量 ≤ STALE_GRACE_MS 的校时，更大步进仍会误判；彻底根治需让
+ * 报告写入与比较使用同源单调时钟基准（如在报告中加 elapsedRealtime 字段），属 xposed / core-data
+ * 跨模块改动，不在本文件范围内。
+ */
+internal fun staleCutoffMs(): Long = bootTimeMs() - STALE_GRACE_MS
 
 /** 一级页面上的一句话概括，例如"8/9 个组件已挂载"；没有任何有效报告时返回 null */
 internal fun hookStatusSummary(reports: Map<String, HookStatusReport?>): Pair<Int, Int>? {
-    val fresh = reports.values.filterNotNull().filterNot { it.isStale(bootTimeMs()) }
+    val fresh = reports.values.filterNotNull().filterNot { it.isStale(staleCutoffMs()) }
     if (fresh.isEmpty()) return null
     return fresh.sumOf { it.hookedCount } to fresh.sumOf { it.components.size }
 }
@@ -58,7 +80,8 @@ fun HookStatusScreen(
     isDark: Boolean = isAppInDarkTheme(),
     onClose: () -> Unit
 ) {
-    val boot = remember(reports) { bootTimeMs() }
+    // 各消费点统一走 staleCutoffMs()（含宽容窗口），避免直接用 bootTimeMs() 估算值比较
+    val boot = remember(reports) { staleCutoffMs() }
     val vendorReport = reports.values.firstOrNull { it != null && !it.isStale(boot) }
 
     Box(

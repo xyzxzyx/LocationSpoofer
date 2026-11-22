@@ -1,6 +1,6 @@
 package com.vincenthzr.locationspoofer.ui.screen
 
-import androidx.appcompat.app.AppCompatDelegate
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -16,7 +16,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.os.LocaleListCompat
 import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
 import com.vincenthzr.locationspoofer.viewmodel.MainViewModel
 import com.vincenthzr.locationspoofer.viewmodel.selectLanguage
@@ -41,6 +40,11 @@ fun LanguageSelectionScreen(viewModel: MainViewModel) {
     }
 
     var selectedLang by remember { mutableStateOf(defaultLang) }
+
+    // 通过 LocalActivityResultRegistryOwner 取宿主 Activity（MainActivity 已向组合树提供 this）。
+    // 不能用上方 LocalContext 取宿主：MainActivity 已把 LocalContext 覆盖为 LocaleUtils.wrap
+    // 的包装上下文（非 Activity），经 ContextWrapper 链解包不可靠。
+    val hostActivity = LocalActivityResultRegistryOwner.current as? android.app.Activity
 
     Box(
         modifier = Modifier
@@ -94,12 +98,10 @@ fun LanguageSelectionScreen(viewModel: MainViewModel) {
 
             Button(
                 onClick = {
+                    // 确认后 selectLanguage 持久化并 recreate() 立即生效；
+                    // AppCompatDelegate 路径在 ComponentActivity 宿主下全 API 级别为空操作，不使用。
                     viewModel.selectLanguage(selectedLang)
-                    AppCompatDelegate.setApplicationLocales(
-                        LocaleListCompat.forLanguageTags(
-                            selectedLang
-                        )
-                    )
+                    hostActivity?.recreate()
                 },
                 modifier = Modifier
                     .fillMaxWidth()

@@ -1,5 +1,6 @@
 package com.vincenthzr.locationspoofer.ui.screen.spoofing
 
+import com.vincenthzr.locationspoofer.data.model.SearchMode
 import com.vincenthzr.locationspoofer.ui.screen.AppPoiItem
 
 /**
@@ -13,15 +14,15 @@ data class SpoofingUiState(
     val showMapTypeDialog: Boolean = false,
     val showCustomCoordDialog: Boolean = false,
     val showStartSpoofingDialog: Boolean = false,
-    val showAppCoordinateScreen: Boolean = false,
 
     // 底部抽屉与搜索状态
-    val isSheetExpanded: Boolean = true,
     val isSearchActive: Boolean = false,
     val searchQuery: String = "",
     val searchResults: List<AppPoiItem> = emptyList(),
     val showSearchResults: Boolean = false,
     val cachedSearchQuery: String = "",
     val cachedSearchAt: Long = 0L,
+    /** 生成当前缓存结果时使用的搜索模式：缓存命中要求模式一致 */
+    val cachedSearchMode: SearchMode? = null,
 
 )

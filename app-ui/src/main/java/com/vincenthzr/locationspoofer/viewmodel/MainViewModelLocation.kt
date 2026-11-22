@@ -17,50 +17,65 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 // MainViewModel 的当前位置获取、原生定位回退与模拟能力评估相关扩展函数
 
-// 当前位置获取
-internal fun MainViewModel.fetchCurrentLocation(ctx: Context, forceCallback: ((Double, Double) -> Unit)? = null) {
+// 当前位置获取。
+// updateInputs=false：只 invoke 回调、不写 _uiState 输入框——供采集地图页进入时静默获取真实位置
+// 做镜头动画（若无条件写入 latitudeInput/longitudeInput，会静默覆盖用户手动输入/收藏点/采集点选定
+// 的模拟目标坐标，还会清不掉 pinned 徽章造成不一致，并经 2 秒采样持久化到 lastMapPosition）。
+// 高德/百度/原生回退三条路径均穿透此标志（仓库先例：fetchRealLocationSilent 的静默语义）。
+// 注意参数顺序：forceCallback 必须保持最后一个，既有调用点（LocationTab/RouteTab）依赖 trailing lambda 语法
+internal fun MainViewModel.fetchCurrentLocation(
+    ctx: Context,
+    updateInputs: Boolean = true,
+    forceCallback: ((Double, Double) -> Unit)? = null
+) {
     viewModelScope.launch(Dispatchers.Main) {
         // 没填高德 Key 时高德定位必然鉴权失败：有百度 Key 先用百度网络定位（室内也快），再不行用系统定位
         if (settingsRepository.getAmapApiKey().isBlank()) {
             val baidu = realLocationHandoff.fetchBaiduLocationGcj()
             if (baidu != null) {
-                applyRealLocationGcj(baidu.first, baidu.second, forceCallback)
+                applyRealLocationGcj(baidu.first, baidu.second, forceCallback, updateInputs)
             } else {
-                fallbackToNativeLocation(ctx, forceCallback, true)
+                fallbackToNativeLocation(ctx, forceCallback, true, updateInputs)
             }
             return@launch
         }
-        val client = try {
-            AMapLocationClient(ctx.applicationContext)
-        } catch (e: Exception) {
-            fallbackToNativeLocation(ctx, forceCallback, true)
-            return@launch
-        }
-        client.setLocationOption(AMapLocationClientOption().apply {
-            locationMode = AMapLocationClientOption.AMapLocationMode.Hight_Accuracy
-            isOnceLocation = true
-            isNeedAddress = false // 禁用逆地理编码，防止因未开通Web服务导致 SERVICE_NOT_EXIST 鉴权错误
-        })
-        client.setLocationListener { loc ->
-            if (loc != null && loc.errorCode == 0) {
-                if (_uiState.value.longitudeInput.isEmpty() || _uiState.value.latitudeInput.isEmpty() || forceCallback != null) {
-                    _uiState.update {
-                        it.copy(
-                            latitudeInput = formatCoordinateInput(loc.latitude),
-                            longitudeInput = formatCoordinateInput(loc.longitude),
-                            showCoordinateError = false
-                        )
-                    }
-                    forceCallback?.invoke(loc.latitude, loc.longitude)
+        // 单次定位用挂起式实现（比照下方 fetchRealLocationSilent）：15 秒超时兜底、协程取消时释放 client，
+        // 防止高德 SDK 永不回调导致"当前定位"入口静默无响应且 client 泄漏（viewModelScope 取消救不了普通 SDK 回调）
+        val amapResult = withTimeoutOrNull(15_000) {
+            suspendCancellableCoroutine<Pair<Double, Double>?> { cont ->
+                val client = try {
+                    AMapLocationClient(ctx.applicationContext)
+                } catch (e: Exception) {
+                    cont.resume(null)
+                    return@suspendCancellableCoroutine
                 }
-            } else {
-                // 如果鉴权失败(如 SERVICE_NOT_EXIST)或其他错误，回退到原生定位
-                fallbackToNativeLocation(ctx, forceCallback, true)
+                fun closeClient() {
+                    runCatching { client.stopLocation(); client.onDestroy() }
+                }
+                cont.invokeOnCancellation { closeClient() }
+                client.setLocationOption(AMapLocationClientOption().apply {
+                    locationMode = AMapLocationClientOption.AMapLocationMode.Hight_Accuracy
+                    isOnceLocation = true
+                    isNeedAddress = false // 禁用逆地理编码，防止因未开通Web服务导致 SERVICE_NOT_EXIST 鉴权错误
+                })
+                client.setLocationListener { loc ->
+                    closeClient()
+                    if (cont.isActive) {
+                        // 坐标写入统一委托 applyRealLocationGcj（含 isSpoofingActive 守卫与能力重评估）；
+                        // errorCode != 0（如 SERVICE_NOT_EXIST 鉴权失败）返回 null，统一走原生回退
+                        cont.resume(if (loc != null && loc.errorCode == 0) loc.latitude to loc.longitude else null)
+                    }
+                }
+                if (cont.isActive) client.startLocation() else closeClient()
             }
-            client.stopLocation()
-            client.onDestroy()
         }
-        client.startLocation()
+        if (amapResult != null) {
+            // 高德 SDK 返回的已是 GCJ-02 坐标，无需转换
+            applyRealLocationGcj(amapResult.first, amapResult.second, forceCallback, updateInputs)
+        } else {
+            // 超时、协程取消或定位报错都回退到原生定位
+            fallbackToNativeLocation(ctx, forceCallback, true, updateInputs)
+        }
     }
 }
 
@@ -69,7 +84,8 @@ internal fun MainViewModel.fetchCurrentLocation(ctx: Context, forceCallback: ((D
 private fun MainViewModel.fallbackToNativeLocation(
     ctx: Context,
     forceCallback: ((Double, Double) -> Unit)?,
-    convertToGcj: Boolean
+    convertToGcj: Boolean,
+    updateInputs: Boolean = true
 ) {
     try {
         val locationManager =
@@ -83,7 +99,7 @@ private fun MainViewModel.fallbackToNativeLocation(
 
         val lastLoc = locationManager.getLastKnownLocation(provider)
         if (lastLoc != null) {
-            applyNativeLocation(ctx, lastLoc, forceCallback, convertToGcj)
+            applyNativeLocation(ctx, lastLoc, forceCallback, convertToGcj, updateInputs)
         } else if (forceCallback != null) {
             android.widget.Toast.makeText(
                 ctx,
@@ -116,7 +132,7 @@ private fun MainViewModel.fallbackToNativeLocation(
                     android.widget.Toast.LENGTH_SHORT
                 ).show()
             }
-            applyNativeLocation(ctx, location, forceCallback, convertToGcj)
+            applyNativeLocation(ctx, location, forceCallback, convertToGcj, updateInputs)
         }
     } catch (e: SecurityException) {
         if (forceCallback != null) {
@@ -135,7 +151,8 @@ private fun MainViewModel.applyNativeLocation(
     ctx: Context,
     location: android.location.Location,
     forceCallback: ((Double, Double) -> Unit)?,
-    convertToGcj: Boolean
+    convertToGcj: Boolean,
+    updateInputs: Boolean = true
 ) {
     var finalLat = location.latitude
     var finalLng = location.longitude
@@ -146,11 +163,27 @@ private fun MainViewModel.applyNativeLocation(
         finalLat = gcj.lat
         finalLng = gcj.lng
     }
-    applyRealLocationGcj(finalLat, finalLng, forceCallback)
+    applyRealLocationGcj(finalLat, finalLng, forceCallback, updateInputs)
 }
 
 /** 把拿到的真实位置填进坐标框（框是空的，或者是用户点了"当前定位"时），并回调给调用方移动地图 */
-private fun MainViewModel.applyRealLocationGcj(lat: Double, lng: Double, forceCallback: ((Double, Double) -> Unit)?) {
+private fun MainViewModel.applyRealLocationGcj(
+    lat: Double,
+    lng: Double,
+    forceCallback: ((Double, Double) -> Unit)?,
+    updateInputs: Boolean = true
+) {
+    // 模拟进行中不覆写输入框（避免真实位置静默替换模拟目标、再经 2 秒采样落盘 lastMapPosition），
+    // 只 invoke 回调让"当前定位"做镜头动画
+    if (_uiState.value.isSpoofingActive) {
+        forceCallback?.invoke(lat, lng)
+        return
+    }
+    if (!updateInputs) {
+        // 静默定位（采集地图页进入时）：不写 _uiState，只回调给调用方移动相机，不触发能力重评估
+        forceCallback?.invoke(lat, lng)
+        return
+    }
     if (_uiState.value.longitudeInput.isEmpty() || _uiState.value.latitudeInput.isEmpty() || forceCallback != null) {
         _uiState.update {
             it.copy(
@@ -160,6 +193,9 @@ private fun MainViewModel.applyRealLocationGcj(lat: Double, lng: Double, forceCa
             )
         }
         forceCallback?.invoke(lat, lng)
+        // 与 updateLatitude/updateLongitude 同口径：写入新坐标后重评估模拟能力，
+        // 使 canMockWifi/canMockCell/canMockBluetooth 与 collected*Json 跟上
+        evaluateMockCapabilities()
     }
 }
 
@@ -256,25 +292,32 @@ private fun MainViewModel.getNativeConverted(
 
 // 坐标输入
 internal fun MainViewModel.updateLongitude(value: String) {
-    if (isValidCoord(value)) {
+    if (isValidCoord(value, isLatitude = false)) {
         _uiState.update { it.copy(longitudeInput = value, showCoordinateError = false) }
         evaluateMockCapabilities()
+    } else {
+        // 非法输入（空串、"-"、非有限数、越界）不写入输入框，置错误状态供 UI 展示
+        _uiState.update { it.copy(showCoordinateError = true) }
     }
 }
 
 internal fun MainViewModel.updateLatitude(value: String) {
-    if (isValidCoord(value)) {
+    if (isValidCoord(value, isLatitude = true)) {
         _uiState.update { it.copy(latitudeInput = value, showCoordinateError = false) }
         evaluateMockCapabilities()
+    } else {
+        _uiState.update { it.copy(showCoordinateError = true) }
     }
 }
 
-private fun MainViewModel.isValidCoord(value: String): Boolean {
-    if (value.isEmpty() || value == "-") return true
-    return value.toDoubleOrNull() != null
+/** 与 startSpoofing 同口径的校验：可解析为有限 double 且按字段落在 lat∈[-90,90] / lng∈[-180,180]，空串与"-"不再放行 */
+private fun MainViewModel.isValidCoord(value: String, isLatitude: Boolean): Boolean {
+    val v = value.toDoubleOrNull() ?: return false
+    if (!v.isFinite()) return false
+    return if (isLatitude) v in -90.0..90.0 else v in -180.0..180.0
 }
 
-internal fun MainViewModel.evaluateMockCapabilities() {
+internal fun MainViewModel.evaluateMockCapabilities(skipPinDistanceCheck: Boolean = false) {
     mockCapabilitiesJob?.cancel()
     val state = _uiState.value
     val lat = state.latitudeInput.toDoubleOrNull()
@@ -297,7 +340,7 @@ internal fun MainViewModel.evaluateMockCapabilities() {
     }
 
     mockCapabilitiesJob = viewModelScope.launch {
-        evaluateMockCapabilitiesSuspend(lat, lng)
+        evaluateMockCapabilitiesSuspend(lat, lng, skipPinDistanceCheck)
     }
 }
 
@@ -327,6 +370,38 @@ internal fun MainViewModel.selectCollectedLocation(locationId: Long) {
     }
 }
 
+/**
+ * 编辑保存后直接用弹窗提交的新值更新选中态：不回读 DB（写入是异步的，
+ * 立即回读会拿到旧坐标，界面出现"保存后跳回旧值"）。
+ */
+internal fun MainViewModel.selectCollectedLocationValues(
+    locationId: Long,
+    lat: Double,
+    lng: Double,
+    placeName: String,
+    remark: String
+) {
+    pinnedLocationRecordId = locationId
+    val name = when {
+        remark.isNotBlank() -> remark
+        placeName.isNotBlank() -> placeName
+        else -> String.format(Locale.US, "(%.5f, %.5f)", lat, lng)
+    }
+    _uiState.update {
+        it.copy(
+            latitudeInput = lat.toString(),
+            longitudeInput = lng.toString(),
+            selectedCollectionRouteId = null,
+            pinnedCollectedLocationId = locationId,
+            pinnedLocationName = name
+        )
+    }
+    // 被钉记录按定义就位于刚提交的坐标（距离恒为 0），锁定校验若在此回读 DB 会与
+    // updateManageDataMetadata 的异步写入竞态（读先于写时拿到旧坐标，>50m 误判自动解锁）；
+    // 故跳过对刚写入行的 50m 回读校验，能力 JSON 由既有 environmentLocations flow 自愈
+    evaluateMockCapabilities(skipPinDistanceCheck = true)
+}
+
 internal fun MainViewModel.clearPinnedCollectedLocation() {
     pinnedLocationRecordId = null
     _uiState.update {
@@ -336,6 +411,24 @@ internal fun MainViewModel.clearPinnedCollectedLocation() {
         )
     }
     evaluateMockCapabilities()
+}
+
+/** 删除采集记录时按来源 id 同步移除对应收藏，避免留下指向不存在记录的孤儿收藏 */
+internal fun MainViewModel.removeFavoriteBySourceLocationId(locationId: Long) {
+    viewModelScope.launch(Dispatchers.IO) {
+        val removed = settingsRepository.getSavedLocations().filter { it.sourceLocationId == locationId }
+        removed.forEach { settingsRepository.removeSavedLocation(it) }
+        if (removed.isNotEmpty()) {
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(savedLocations = settingsRepository.getSavedLocations()) }
+            }
+        }
+    }
+}
+
+/** 镜头回中请求被 UI 消费后清空，防止界面重建时重复触发动画 */
+internal fun MainViewModel.clearMapRecenterRequest() {
+    _uiState.update { it.copy(mapRecenterRequest = null) }
 }
 
 private fun MainViewModel.calculateDistanceMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
@@ -348,11 +441,18 @@ private fun MainViewModel.calculateDistanceMeters(lat1: Double, lng1: Double, la
     return 2 * 6378137.0 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1 - a))
 }
 
-internal suspend fun MainViewModel.evaluateMockCapabilitiesSuspend(lat: Double, lng: Double) {
+internal suspend fun MainViewModel.evaluateMockCapabilitiesSuspend(
+    lat: Double,
+    lng: Double,
+    skipPinDistanceCheck: Boolean = false
+) {
     val currentPinnedId = pinnedLocationRecordId
     var pinnedRecord: com.vincenthzr.locationspoofer.data.db.CompleteLocation? = null
 
-    if (currentPinnedId != null) {
+    // skipPinDistanceCheck：弹窗编辑保存场景，被钉记录按定义就位于刚提交的坐标（距离恒为 0）。
+    // 此路径不回读刚写入的行（updateManageDataMetadata 是异步写入，读先于写会拿到旧坐标，
+    // >50m 误判自动解锁且无人恢复），能力 JSON 由既有 environmentLocations flow 重新发送自愈。
+    if (currentPinnedId != null && !skipPinDistanceCheck) {
         val pinned = withContext(Dispatchers.IO) {
             environmentDao.getCompleteLocationById(currentPinnedId)
         }
@@ -494,6 +594,9 @@ internal fun MainViewModel.checkEnvTokens(wigleToken: String, opencellidToken: S
                 com.vincenthzr.locationspoofer.utils.TokenCheck.VALID -> R.string.token_status_valid
                 com.vincenthzr.locationspoofer.utils.TokenCheck.INVALID -> R.string.token_status_invalid
                 com.vincenthzr.locationspoofer.utils.TokenCheck.BAD_FORMAT -> badFormat
+                // B28-F2：限流/服务器出错与"连不上服务器"分开提示（服务器可达但无法判断）
+                com.vincenthzr.locationspoofer.utils.TokenCheck.RATE_LIMITED -> R.string.token_status_rate_limited
+                com.vincenthzr.locationspoofer.utils.TokenCheck.SERVER_ERROR -> R.string.token_status_server_error
                 com.vincenthzr.locationspoofer.utils.TokenCheck.NETWORK_ERROR -> R.string.token_status_network
             }
         )
@@ -507,6 +610,26 @@ internal fun MainViewModel.checkEnvTokens(wigleToken: String, opencellidToken: S
             )
         )
     }
+}
+
+/**
+ * WiGLE / OpenCellID 在线导入后的来源标注回写（共用）。
+ * 用 saveEnvironmentData 返回的记录 id 直接定位目标（替换/复用/新建三条路径都已正确返回），
+ * 只写 placeName/remark（updateBasicInfo，B17-X1）：
+ * - 不走 updateMetadata——那条 UPDATE 会连坐重写 lat/lng 与 selected* 三列，复用点位上
+ *   用户已选定的设备会被入参静默覆盖（目标记录按 id 精确命中，lat/lng 入参本就冗余）；
+ * - placeName/remark 仅在原值为空白时才写导入标注，避免覆写用户内容。
+ */
+private suspend fun MainViewModel.markImportedLocation(locId: Long, lat: Double, lng: Double, importLabel: String) {
+    val record = environmentDao.getCompleteLocationById(locId) ?: return
+    val placeName = if (record.location.placeName.isBlank()) importLabel else record.location.placeName
+    val remark = if (record.location.remark.isBlank()) {
+        context.getString(R.string.lat_lng_format_prefix) +
+            " (${String.format("%.6f", lat)}, ${String.format("%.6f", lng)})"
+    } else {
+        record.location.remark
+    }
+    environmentDao.updateBasicInfo(locId, placeName, remark)
 }
 
 internal suspend fun MainViewModel.fetchWifiFromWigleSync(lat: Double, lng: Double) {
@@ -596,26 +719,9 @@ internal suspend fun MainViewModel.fetchWifiFromWigleSync(lat: Double, lng: Doub
             val formattedWifiJson = wifiObj.toString()
 
             withContext(Dispatchers.IO) {
-                saveEnvironmentData(lat, lng, formattedWifiJson, "[]", "[]")
-                // 更新 metadata 以指示 WiGLE 来源
-                val newestLocation = environmentDao.getAllLocations()
-                    .firstOrNull { it.lat == lat && it.lng == lng }
-                if (newestLocation != null) {
-                    val latLngPrefix = context.getString(R.string.lat_lng_format_prefix)
-                    environmentDao.updateMetadata(
-                        newestLocation.id,
-                        lat,
-                        lng,
-                        context.getString(R.string.wigle_import),
-                        "$latLngPrefix (${String.format("%.6f", lat)}, ${
-                            String.format(
-                                "%.6f",
-                                lng
-                            )
-                        })",
-                        null, null, null
-                    )
-                }
+                // 用 saveEnvironmentData 返回的记录 id 定位目标，避免全表精确反查误命中同坐标的其他记录
+                val locId = saveEnvironmentData(lat, lng, formattedWifiJson, "[]", "[]")
+                markImportedLocation(locId, lat, lng, context.getString(R.string.wigle_import))
             }
 
             withContext(Dispatchers.Main) {
@@ -673,25 +779,9 @@ internal suspend fun MainViewModel.fetchCellFromOpenCellIdSync(lat: Double, lng:
             }
 
             withContext(Dispatchers.IO) {
-                saveEnvironmentData(lat, lng, "{}", formattedCells.toString(), "[]")
-                val newestLocation = environmentDao.getAllLocations()
-                    .firstOrNull { it.lat == lat && it.lng == lng }
-                if (newestLocation != null) {
-                    val latLngPrefix = context.getString(R.string.lat_lng_format_prefix)
-                    environmentDao.updateMetadata(
-                        newestLocation.id,
-                        lat,
-                        lng,
-                        context.getString(R.string.opencellid_import),
-                        "$latLngPrefix (${String.format("%.6f", lat)}, ${
-                            String.format(
-                                "%.6f",
-                                lng
-                            )
-                        })",
-                        null, null, null
-                    )
-                }
+                // 用 saveEnvironmentData 返回的记录 id 定位目标，避免全表精确反查误命中同坐标的其他记录
+                val locId = saveEnvironmentData(lat, lng, "{}", formattedCells.toString(), "[]")
+                markImportedLocation(locId, lat, lng, context.getString(R.string.opencellid_import))
             }
 
             withContext(Dispatchers.Main) {

@@ -3,6 +3,8 @@ package com.vincenthzr.locationspoofer.ui.screen
 import com.vincenthzr.locationspoofer.ui.components.Dialog
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -141,7 +143,15 @@ fun CoordinateSelectionDialog(
                 }
 
                 // 坐标系选项列表
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // fontScale 2.0 或小屏下 desc 换行加倍会让内容总高超出屏幕，裁掉底部确认按钮；
+                // 这里只给选项列表加高度上限+滚动，头部与底部按钮行固定在滚动区外恒可达
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     options.forEach { option ->
                         val isSelected = option.key == selectedOption
                         Box(

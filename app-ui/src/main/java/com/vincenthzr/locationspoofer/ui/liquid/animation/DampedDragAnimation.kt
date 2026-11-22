@@ -11,6 +11,7 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -54,6 +55,12 @@ class DampedDragAnimation(
 
     private val mutatorMutex = MutatorMutex()
 
+    // 当前未决的 release 收敛等待/复位动画协程（B5-F1/B5-F2，单一在途）。
+    // 该等待协程逃逸出 animateToValue() 的 mutatorMutex 取消范围，若不在新手势开始时显式取消，
+    // 上一次手势的等待者会在全局收敛条件满足后无条件把 pressProgress/scaleX/scaleY
+    // 动画回 0f/initialScale，压掉新手势的按压视觉。
+    private var pendingReleaseJob: Job? = null
+
     private val velocityTracker = VelocityTracker()
 
     val value: Float get() = valueAnimation.value
@@ -91,6 +98,9 @@ class DampedDragAnimation(
     }
 
     fun press() {
+        // 与 release 互斥：新手势开始即取消未决的 release 收敛等待/复位动画，
+        // 避免 111-113 行复位逻辑压掉本次按压动画（机制 (a)，cancelJob=true）。
+        cancelPendingRelease()
         velocityTracker.resetTracking()
         animationScope.launch {
             launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
@@ -100,7 +110,11 @@ class DampedDragAnimation(
     }
 
     fun release() {
-        animationScope.launch {
+        // 同一时刻只保留一个在途 release：先取消上一个手势的收敛等待/复位动画，
+        // 防止快速连发手势时等待协程无限堆积（onDragEnd/onDragCancel 直调与
+        // onDragStopped -> animateToValue -> release() 两条路径都会走到这里）。
+        cancelPendingRelease()
+        pendingReleaseJob = animationScope.launch {
             withFrameNanos { }
             if (value != targetValue) {
                 val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
@@ -129,6 +143,10 @@ class DampedDragAnimation(
     fun animateToValue(value: Float) {
         animationScope.launch {
             mutatorMutex.mutate {
+                // 进入新手势 mutate 块即取消未决的 release 收敛等待/复位动画：
+                // 该等待逃逸出本 mutate 的取消范围，若不显式取消，旧手势的复位
+                // 会在新手势进行中满足全局收敛条件后压掉按压视觉（机制 (a)）。
+                cancelPendingRelease()
                 press()
                 val targetValue = value.coerceIn(valueRange)
                 launch { valueAnimation.animateTo(targetValue, valueAnimationSpec) }
@@ -138,6 +156,12 @@ class DampedDragAnimation(
                 release()
             }
         }
+    }
+
+    /** 取消未决的 release 收敛等待/复位动画；等待被取消后，复位动画不再执行。 */
+    private fun cancelPendingRelease() {
+        pendingReleaseJob?.cancel()
+        pendingReleaseJob = null
     }
 
     private fun updateVelocity() {

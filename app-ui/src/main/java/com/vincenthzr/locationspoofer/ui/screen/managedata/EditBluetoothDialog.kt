@@ -25,7 +25,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
-import java.util.Locale
 
 @Composable
 fun EditBluetoothDialog(
@@ -37,7 +36,9 @@ fun EditBluetoothDialog(
         name: String,
         scanRecordHex: String,
         rssi: Int,
-        isDesignated: Boolean
+        isDesignated: Boolean,
+        /** 编辑时的原地址（新建为 null）：键变更时由下游按原键删旧写新，避免反查不到旧条目留孤儿行 */
+        initialAddress: String?
     ) -> Unit
 ) {
     val isEdit = initialItem != null
@@ -46,6 +47,21 @@ fun EditBluetoothDialog(
     var rssi by remember { mutableIntStateOf(initialItem?.rssi ?: -60) }
     var scanRecordHex by remember { mutableStateOf(initialItem?.scanRecordHex ?: "") }
     var isDesignated by remember { mutableStateOf(initialItem?.isDesignated ?: true) }
+
+    // MAC 校验：12 位十六进制（支持自动补冒号）；广播包只允许成对的十六进制字节
+    val addressNormalized = remember(address) {
+        val hex = address.trim().replace(":", "").replace("-", "")
+        if (hex.length == 12 && hex.all { it.isDigit() || it in 'A'..'F' || it in 'a'..'f' }) {
+            hex.chunked(2).joinToString(":")
+        } else null
+    }
+    val addressValid = addressNormalized != null
+    val scanHexValid = remember(scanRecordHex) {
+        val hex = scanRecordHex.trim().replace(" ", "").replace(":", "")
+        hex.isEmpty() || (hex.length % 2 == 0 && hex.all { it.isDigit() || it in 'A'..'F' || it in 'a'..'f' })
+    }
+    val inputValid = addressValid && scanHexValid
+    val invalidHint = stringResource(R.string.bt_input_invalid)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -175,7 +191,7 @@ fun EditBluetoothDialog(
                             onValueChange = { address = it.uppercase() },
                             textStyle = TextStyle(
                                 fontSize = 14.sp,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = if (address.isNotBlank() && !addressValid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.Medium
                             ),
                             singleLine = true,
@@ -191,6 +207,14 @@ fun EditBluetoothDialog(
                                 inner()
                             }
                         )
+                        if (address.isNotBlank() && !addressValid) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = invalidHint,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
 
                     // 信号强度 RSSI
@@ -213,7 +237,13 @@ fun EditBluetoothDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf(-45 to "-45 极近", -60 to "-60 良好", -75 to "-75 一般", -90 to "-90 较远").forEach { (lvl, lbl) ->
+                            // RSSI 档位文案抽成字符串资源（B9-F5）
+                            listOf(
+                                -45 to stringResource(R.string.signal_strength_very_strong, -45),
+                                -60 to stringResource(R.string.signal_strength_good, -60),
+                                -75 to stringResource(R.string.signal_strength_fair, -75),
+                                -90 to stringResource(R.string.signal_strength_weak, -90)
+                            ).forEach { (lvl, lbl) ->
                                 val isChosen = rssi == lvl
                                 Box(
                                     modifier = Modifier
@@ -256,7 +286,7 @@ fun EditBluetoothDialog(
                             onValueChange = { scanRecordHex = it },
                             textStyle = TextStyle(
                                 fontSize = 12.5.sp,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = if (scanRecordHex.isNotBlank() && !scanHexValid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
                             ),
                             minLines = 2,
                             maxLines = 3,
@@ -272,6 +302,15 @@ fun EditBluetoothDialog(
                                 inner()
                             }
                         )
+                        // Hex 非法红字提示，与地址非法提示一致
+                        if (scanRecordHex.isNotBlank() && !scanHexValid) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = invalidHint,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
 
                     // 设为模拟首选蓝牙开关
@@ -328,20 +367,25 @@ fun EditBluetoothDialog(
 
                     Button(
                         onClick = {
-                            val finalAddress = address.ifBlank {
-                                String.format(Locale.US, "02:00:00:%02X:%02X:%02X", (0..255).random(), (0..255).random(), (0..255).random())
-                            }
+                            if (!inputValid) return@Button
+                            val finalAddress = addressNormalized!!
                             val finalName = name.ifBlank { "Mock_BLE" }
                             onSave(
                                 finalAddress,
                                 finalName,
                                 scanRecordHex,
                                 rssi,
-                                isDesignated
+                                isDesignated,
+                                // 原地址始终随保存回传（即使未改键），由下游判重；新建时为 null
+                                initialItem?.address
                             )
                         },
+                        enabled = inputValid,
                         shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9C27B0)),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF9C27B0),
+                            disabledContainerColor = Color(0xFF9C27B0).copy(alpha = 0.35f)
+                        ),
                         modifier = Modifier
                             .weight(1.3f)
                             .height(42.dp)

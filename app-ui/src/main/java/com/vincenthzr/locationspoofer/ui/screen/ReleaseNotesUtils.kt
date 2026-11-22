@@ -134,26 +134,37 @@ data class SemVer(
     val minor: Int = 0,
     val patch: Int = 0,
     val isPrerelease: Boolean = false,
-    val prereleaseNumber: Int = 0
+    val prereleaseNumber: Int = 0,
+    val prereleaseLabel: String = ""
 ) : Comparable<SemVer> {
     companion object {
-        fun parse(version: String): SemVer {
-            val clean = version.lowercase().removePrefix("v").trim()
+        // 严格核心版本：仅接受数字点分段（"4"、"4.0"、"4.0.2"…），
+        // 其余（如 "release"）解析失败，不再静默归 0。
+        private val coreRegex = Regex("""\d+(\.\d+)*""")
+
+        fun parse(version: String): SemVer? {
+            val clean = version.trim().lowercase().removePrefix("v")
             val dashIndex = clean.indexOf('-').let { if (it >= 0) it else clean.indexOf('_') }
             val coreStr = if (dashIndex >= 0) clean.substring(0, dashIndex) else clean
             val suffix = if (dashIndex >= 0) clean.substring(dashIndex + 1) else ""
 
-            val coreParts = coreStr.split('.').map { it.toIntOrNull() ?: 0 }
-            val major = coreParts.getOrElse(0) { 0 }
-            val minor = coreParts.getOrElse(1) { 0 }
-            val patch = coreParts.getOrElse(2) { 0 }
+            if (!coreRegex.matches(coreStr)) return null
+            val coreParts = coreStr.split('.').map { it.toIntOrNull() ?: return null }
 
             val isPrerelease = suffix.isNotEmpty()
             val prereleaseNumber = if (isPrerelease) {
                 Regex("""\d+""").find(suffix)?.value?.toIntOrNull() ?: 1
             } else 0
 
-            return SemVer(major, minor, patch, isPrerelease, prereleaseNumber)
+            return SemVer(
+                major = coreParts.getOrElse(0) { 0 },
+                minor = coreParts.getOrElse(1) { 0 },
+                patch = coreParts.getOrElse(2) { 0 },
+                isPrerelease = isPrerelease,
+                prereleaseNumber = prereleaseNumber,
+                // 保留完整后缀用于序号相同（含无数字后缀）时的确定性次序
+                prereleaseLabel = if (isPrerelease) suffix else ""
+            )
         }
     }
 
@@ -167,15 +178,19 @@ data class SemVer(
         if (isPrerelease && !other.isPrerelease) return -1
         if (!isPrerelease && !other.isPrerelease) return 0
 
-        // 都是预览版，比较序号 (例如 preview.2 > preview.1)
-        return prereleaseNumber.compareTo(other.prereleaseNumber)
+        // 都是预览版，先比较序号 (例如 preview.2 > preview.1)
+        if (prereleaseNumber != other.prereleaseNumber) {
+            return prereleaseNumber.compareTo(other.prereleaseNumber)
+        }
+        // 序号相同（含同为无数字后缀的兜底 1）时按后缀字典序兜底，
+        // 避免 "beta" 与 "rc" 等不同后缀被误判为同一版本
+        return prereleaseLabel.compareTo(other.prereleaseLabel)
     }
 }
 
 fun isNewerVersion(versionStr: String, currentStr: String): Boolean {
-    return try {
-        SemVer.parse(versionStr) > SemVer.parse(currentStr)
-    } catch (e: Exception) {
-        false
-    }
+    // 解析失败（非法 tag 格式或非数字核心段）时保守返回 false，保持签名不变
+    val version = SemVer.parse(versionStr) ?: return false
+    val current = SemVer.parse(currentStr) ?: return false
+    return version > current
 }

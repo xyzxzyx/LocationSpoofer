@@ -390,6 +390,9 @@ fun SystemHookAppsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(
                         onClick = { viewModel.selectAllUserAppsForSystemHook() },
+                        // 列表未加载完成时全选会静默命中空集（仅原样回写原集合且无任何反馈），
+                        // 加载期间禁用置灰，避免冷启动后首次进入本页的加载窗口内误触
+                        enabled = !uiState.isLoadingInstalledApps && uiState.installedAppsForSystemHook.isNotEmpty(),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Text(

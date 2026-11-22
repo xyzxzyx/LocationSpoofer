@@ -52,7 +52,9 @@ object MapCoverageHelper {
                 dLat * dLat + dLng * dLng
             }
         } else {
-            locations.reversed()
+            // 显式按 timestamp 降序：数据源查询无 ORDER BY（行序由 SQLite 决定），
+            // 不能依赖输入列表顺序；保证 30m 网格先到先得去重保留的是最新点。
+            locations.sortedByDescending { it.timestamp }
         }
 
         val result = ArrayList<LocationRecord>(maxCircles)

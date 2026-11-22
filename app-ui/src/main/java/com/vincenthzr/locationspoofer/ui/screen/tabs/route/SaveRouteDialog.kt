@@ -30,10 +30,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.data.model.RoutePoint
+import kotlinx.coroutines.launch
 import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
 import com.vincenthzr.locationspoofer.ui.theme.AppColors
 import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 import com.vincenthzr.locationspoofer.viewmodel.MainViewModel
+import com.vincenthzr.locationspoofer.viewmodel.SaveRouteResult
 import com.vincenthzr.locationspoofer.viewmodel.saveRoute
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 
@@ -45,11 +47,53 @@ fun SaveRouteDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），两处回调共用
+    // 带动态参数的格式串：hoist 模板后在回调里 .format(...)（lint: LocalContextGetResourceValueCall）
     val saveSuccessText = stringResource(R.string.save_success)
+    val duplicateNameText = stringResource(R.string.route_name_duplicate)
+    val saveFailedText = stringResource(R.string.route_save_failed)
     var routeName by remember { mutableStateOf("") }
+    var showDuplicateHint by remember { mutableStateOf(false) }
+    // 保存请求进行中：按钮/回车防重入，直到拿到保存结果
+    var isSaving by remember { mutableStateOf(false) }
+    // 点击保存瞬间用的最新已收集列表（VM 的 savedRoutes 由 Room Flow 驱动，见 MainViewModelSettings），
+    // 只作入口级拦截；插入前的最终重名复查在 saveRoute 协程内查 DB 快照，兜住这里的竞态窗口
+    val appState by viewModel.uiState.collectAsState()
     val focusRequester = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
     val textSecondary = AppColors.textSecondary(isDark)
+
+    fun hasDuplicateName(name: String): Boolean =
+        appState.savedRoutes.any { it.name == name.trim() }
+
+    fun confirmSave() {
+        val trimmed = routeName.trim()
+        if (trimmed.isEmpty() || isSaving) return
+        if (hasDuplicateName(trimmed)) {
+            showDuplicateHint = true
+            Toast.makeText(context, duplicateNameText, Toast.LENGTH_SHORT).show()
+            return
+        }
+        showDuplicateHint = false
+        isSaving = true
+        scope.launch {
+            when (viewModel.saveRoute(trimmed, routePoints)) {
+                SaveRouteResult.Success -> {
+                    Toast.makeText(context, saveSuccessText, Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                }
+                // 入口快照没拦住、DB 里已有同名（并发保存/导入产生）：提示换名，不关弹窗
+                SaveRouteResult.DuplicateName -> {
+                    isSaving = false
+                    showDuplicateHint = true
+                    Toast.makeText(context, duplicateNameText, Toast.LENGTH_SHORT).show()
+                }
+                SaveRouteResult.Failed -> {
+                    isSaving = false
+                    Toast.makeText(context, saveFailedText, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
@@ -123,7 +167,10 @@ fun SaveRouteDialog(
                     ) {
                         BasicTextField(
                             value = routeName,
-                            onValueChange = { routeName = it },
+                            onValueChange = {
+                                routeName = it
+                                showDuplicateHint = false
+                            },
                             textStyle = TextStyle(
                                 fontSize = 15.sp,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -135,14 +182,8 @@ fun SaveRouteDialog(
                             ),
                             keyboardActions = KeyboardActions(
                                 onDone = {
-                                    if (routeName.isNotBlank()) {
-                                        viewModel.saveRoute(routeName, routePoints)
-                                        Toast.makeText(
-                                            context,
-                                            saveSuccessText,
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                        onDismiss()
+                                    if (routeName.isNotBlank() && !isSaving) {
+                                        confirmSave()
                                     }
                                 }
                             ),
@@ -179,6 +220,14 @@ fun SaveRouteDialog(
                     }
                 }
 
+                if (showDuplicateHint) {
+                    Text(
+                        text = duplicateNameText,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
                 // 底部操作按钮
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -207,16 +256,10 @@ fun SaveRouteDialog(
                     Button(
                         onClick = {
                             if (routeName.isNotBlank()) {
-                                viewModel.saveRoute(routeName, routePoints)
-                                Toast.makeText(
-                                    context,
-                                    saveSuccessText,
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                onDismiss()
+                                confirmSave()
                             }
                         },
-                        enabled = routeName.isNotBlank(),
+                        enabled = routeName.isNotBlank() && !isSaving,
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AccentBlue,

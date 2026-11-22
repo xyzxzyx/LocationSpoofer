@@ -70,6 +70,7 @@ import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 import com.vincenthzr.locationspoofer.viewmodel.FavoriteToggleResult
 import com.vincenthzr.locationspoofer.viewmodel.MainViewModel
 import com.vincenthzr.locationspoofer.viewmodel.ManageDataViewModel
+import com.vincenthzr.locationspoofer.viewmodel.commitSpoofingDialogOptions
 import com.vincenthzr.locationspoofer.viewmodel.fetchCurrentLocation
 import com.vincenthzr.locationspoofer.viewmodel.handleSpoofingIntent
 import com.vincenthzr.locationspoofer.viewmodel.importEnvironmentData
@@ -80,20 +81,12 @@ import com.vincenthzr.locationspoofer.viewmodel.removeSavedLocation
 import com.vincenthzr.locationspoofer.viewmodel.saveCurrentLocation
 import com.vincenthzr.locationspoofer.viewmodel.selectCollectedRoute
 import com.vincenthzr.locationspoofer.viewmodel.selectCollectedLocation
-import com.vincenthzr.locationspoofer.viewmodel.setAltitude
-import com.vincenthzr.locationspoofer.viewmodel.setAltitudeVariation
 import com.vincenthzr.locationspoofer.viewmodel.setMapEngine
 import com.vincenthzr.locationspoofer.viewmodel.setMapType
-import com.vincenthzr.locationspoofer.viewmodel.setSatelliteCount
 import com.vincenthzr.locationspoofer.viewmodel.setSearchMode
 import com.vincenthzr.locationspoofer.viewmodel.startSpoofing
 import com.vincenthzr.locationspoofer.viewmodel.stopSpoofing
 import com.vincenthzr.locationspoofer.viewmodel.toggleCollectedLocationFavorite
-import com.vincenthzr.locationspoofer.viewmodel.toggleEnableJitter
-import com.vincenthzr.locationspoofer.viewmodel.toggleMockBluetooth
-import com.vincenthzr.locationspoofer.viewmodel.toggleMockCell
-import com.vincenthzr.locationspoofer.viewmodel.toggleMockWifi
-import com.vincenthzr.locationspoofer.viewmodel.toggleRestartAppsOnSpoof
 import com.vincenthzr.locationspoofer.viewmodel.updateLatitude
 import com.vincenthzr.locationspoofer.viewmodel.updateLongitude
 import kotlinx.coroutines.launch
@@ -114,6 +107,8 @@ fun LocationTab(
     val context = LocalContext.current
     // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），回调里直接用
     val importMergeSuccessText = stringResource(R.string.import_merge_success)
+    val importParseFailedText = stringResource(R.string.import_parse_failed)
+    val keyRestartHintText = stringResource(R.string.restart_required_hint)
     val favoriteFailedText = stringResource(R.string.favorite_failed)
     // 带动态参数的格式串：hoist 模板后在回调里 .format(...)
     val locatedToSavedPointTemplate = stringResource(R.string.located_to_saved_point)
@@ -166,8 +161,21 @@ fun LocationTab(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let {
-            viewModel.importEnvironmentData(it) {
-                Toast.makeText(context, importMergeSuccessText, Toast.LENGTH_SHORT).show()
+            // 按成败分别提示（B14-F1 第三份/B17-F1）：pkg==null 或落库异常时不再弹"导入合并成功"；
+            // 导入改写了 Google Key 时补发重启提示（Places 仅进程启动期初始化，B21-F1）
+            viewModel.importEnvironmentData(it) { success, googleKeyChanged ->
+                Toast.makeText(
+                    context,
+                    if (success) importMergeSuccessText else importParseFailedText,
+                    Toast.LENGTH_SHORT
+                ).show()
+                if (success && googleKeyChanged) {
+                    Toast.makeText(
+                        context,
+                        keyRestartHintText,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
     }
@@ -176,9 +184,14 @@ fun LocationTab(
         focusManager.clearFocus()
         keyboardController?.hide()
         val now = System.currentTimeMillis()
+        // 发起请求前捕获本次关键字与模式，回调只关联本次请求（丢弃过期响应）
+        val requestKeyword = spoofingUiState.searchQuery
+        val requestMode = uiState.searchMode
         val hasRecentSearchCache =
             spoofingUiState.searchResults.isNotEmpty() &&
-                    spoofingUiState.cachedSearchQuery == spoofingUiState.searchQuery &&
+                    spoofingUiState.cachedSearchQuery == requestKeyword &&
+                    // 缓存命中要求 searchMode 一致：LOCAL 与 POI 结果不共用一份缓存
+                    spoofingUiState.cachedSearchMode == requestMode &&
                     now - spoofingUiState.cachedSearchAt <= searchCacheDurationMs
 
         if (hasRecentSearchCache) {
@@ -186,34 +199,44 @@ fun LocationTab(
                 SpoofingIntent.SetSearchResults(
                     results = spoofingUiState.searchResults,
                     show = true,
-                    query = spoofingUiState.searchQuery
+                    query = requestKeyword,
+                    searchMode = requestMode
                 )
             )
         } else if (uiState.searchMode == SearchMode.LOCAL) {
             coroutineScope.launch {
                 val results = viewModel.performLocalSearch()
-                onIntent(
-                    SpoofingIntent.SetSearchResults(
-                        results = results,
-                        show = true,
-                        query = spoofingUiState.searchQuery
+                // 只接收本次请求的结果：关键字已被改写或搜索模式已切换时丢弃过期响应
+                if (spoofingUiState.searchQuery == requestKeyword && uiState.searchMode == requestMode) {
+                    onIntent(
+                        SpoofingIntent.SetSearchResults(
+                            results = results,
+                            show = true,
+                            query = requestKeyword,
+                            searchMode = requestMode
+                        )
                     )
-                )
+                }
             }
-        } else if (spoofingUiState.searchQuery.isNotBlank()) {
+        } else if (requestKeyword.isNotBlank()) {
             performPoiSearch(
                 context = context,
                 mapEngine = uiState.effectiveMapEngine,
-                keyword = spoofingUiState.searchQuery,
+                keyword = requestKeyword,
                 isDomestic = viewModel.isDomesticEnvironment()
-            ) { results ->
-                onIntent(
-                    SpoofingIntent.SetSearchResults(
-                        results = results,
-                        show = true,
-                        query = spoofingUiState.searchQuery
+            ) { results, requestKeywordOfResponse ->
+                // 只接收本次请求的结果：回调带回了请求关键字，关键字已被改写或搜索模式已切换时丢弃过期响应
+                val fresh = spoofingUiState.searchQuery == requestKeywordOfResponse && uiState.searchMode == requestMode
+                if (fresh) {
+                    onIntent(
+                        SpoofingIntent.SetSearchResults(
+                            results = results,
+                            show = true,
+                            query = requestKeyword,
+                            searchMode = requestMode
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -576,32 +599,39 @@ fun LocationTab(
                 viewModel.startSpoofing()
                 onIntent(SpoofingIntent.SetStartSpoofingDialogVisible(false))
             },
-            onToggleWifi = viewModel::toggleMockWifi,
-            onToggleCell = viewModel::toggleMockCell,
-            onToggleBluetooth = viewModel::toggleMockBluetooth,
-            onToggleJitter = viewModel::toggleEnableJitter,
-            onToggleRestartApps = viewModel::toggleRestartAppsOnSpoof,
-            onAltitudeChange = viewModel::setAltitude,
-            onAltitudeVariationChange = viewModel::setAltitudeVariation,
-            onSatelliteCountChange = viewModel::setSatelliteCount
+            // 弹窗内开关/输入只改本地副本；点"开始模拟"才经这里批量落库
+            onConfirmOptions = { options ->
+                viewModel.commitSpoofingDialogOptions(
+                    mockWifi = options.mockWifi,
+                    mockCell = options.mockCell,
+                    mockBluetooth = options.mockBluetooth,
+                    enableJitter = options.enableJitter,
+                    restartAppsOnSpoof = options.restartAppsOnSpoof,
+                    altitude = options.altitudeInput,
+                    altitudeVariationM = options.altitudeVariationM,
+                    satelliteCount = options.satelliteCountInput
+                )
+            }
         )
     }
 
     if (spoofingUiState.showCustomCoordDialog) {
+        // 弹窗内部已做有限数与 ±90/±180 校验；这里只在合法时写输入框并动镜头
         CustomCoordinateDialog(
             initialLat = uiState.latitudeInput,
             initialLng = uiState.longitudeInput,
             isDark = isDark,
             onDismiss = { onIntent(SpoofingIntent.SetCustomCoordDialogVisible(false)) },
             onConfirm = { lat, lng ->
-                viewModel.updateLatitude(lat)
-                viewModel.updateLongitude(lng)
-                lat.toDoubleOrNull()?.let { latVal ->
-                    lng.toDoubleOrNull()?.let { lngVal ->
-                        mapController?.animateCamera(latVal, lngVal, 17.5f)
-                    }
+                val latVal = lat.toDoubleOrNull()?.takeIf { it.isFinite() && it in -90.0..90.0 }
+                val lngVal = lng.toDoubleOrNull()?.takeIf { it.isFinite() && it in -180.0..180.0 }
+                if (latVal != null && lngVal != null) {
+                    viewModel.updateLatitude(lat)
+                    viewModel.updateLongitude(lng)
+                    mapController?.animateCamera(latVal, lngVal, 17.5f)
+                    onIntent(SpoofingIntent.SetCustomCoordDialogVisible(false))
                 }
-                onIntent(SpoofingIntent.SetCustomCoordDialogVisible(false))
+                // 非法输入不关闭弹窗、不 animateCamera，由弹窗就地提示
             }
         )
     }

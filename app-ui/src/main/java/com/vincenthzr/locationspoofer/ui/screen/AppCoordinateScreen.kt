@@ -1,5 +1,8 @@
 package com.vincenthzr.locationspoofer.ui.screen
 
+import android.content.Context
+import android.graphics.drawable.Drawable
+import android.util.LruCache
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,6 +40,7 @@ import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
 import com.vincenthzr.locationspoofer.ui.theme.AppColors
 import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 import com.vincenthzr.locationspoofer.viewmodel.MainViewModel
+import com.vincenthzr.locationspoofer.viewmodel.removeAppCoordinateSystem
 import com.vincenthzr.locationspoofer.viewmodel.setAppCoordinateSystem
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 
@@ -68,10 +72,12 @@ fun AppCoordinateScreen(
     var selectedApp by remember { mutableStateOf<AppInfoItem?>(null) }
     val isDark = isAppInDarkTheme()
 
-    // 统计已自定义坐标系的应用数量
+    // 统计已自定义坐标系的应用数量（"AUTO" 是弹窗的默认推荐项，hook 侧 CoordinateConverter
+    // 对它与缺省同等处理，功能上等价默认，不计入已自定义）
     val customConfiguredCount = remember(uiState.hookedApps, uiState.appCoordinateSystems) {
         uiState.hookedApps.count { app ->
-            uiState.appCoordinateSystems.containsKey(app.packageName)
+            val sys = uiState.appCoordinateSystems[app.packageName]
+            sys != null && sys != "AUTO"
         }
     }
 
@@ -84,7 +90,9 @@ fun AppCoordinateScreen(
 
                 if (!matchesSearch) return@filter false
 
-                val isCustom = uiState.appCoordinateSystems.containsKey(app.packageName)
+                val sys = uiState.appCoordinateSystems[app.packageName]
+                // "AUTO" 等价 hook 侧默认，不算已自定义
+                val isCustom = sys != null && sys != "AUTO"
 
                 when (selectedFilter) {
                     CoordinateFilterTab.All -> true
@@ -359,7 +367,13 @@ fun AppCoordinateScreen(
             isDark = isDark,
             onDismiss = { selectedApp = null },
             onSelect = { sys ->
-                viewModel.setAppCoordinateSystem(app.packageName, sys)
+                // "AUTO" 即恢复默认：移除映射条目而不是持久化一个 hook 侧等价默认的值，
+                // 否则 Customized 计数/过滤/徽章会永久累积只是碰过默认项的应用
+                if (sys == "AUTO") {
+                    viewModel.removeAppCoordinateSystem(app.packageName)
+                } else {
+                    viewModel.setAppCoordinateSystem(app.packageName, sys)
+                }
                 selectedApp = null
             }
         )
@@ -373,7 +387,8 @@ private fun AppItemCard(
     isDark: Boolean,
     onClick: () -> Unit
 ) {
-    val isCustom = currentCoordinateSystem != null
+    // "AUTO" 等价 hook 侧默认，徽章不做 AccentBlue 高亮
+    val isCustom = currentCoordinateSystem != null && currentCoordinateSystem != "AUTO"
     val displaySystem = currentCoordinateSystem ?: "AUTO"
 
     MiuixCard(
@@ -488,6 +503,33 @@ private fun AppItemCard(
     }
 }
 
+// 模块级图标缓存：AppIconImage 被 LazyColumn 列表行（本文件 / SystemHookAppsScreen）
+// 与 CoordinateSelectionDialog 复用，原先每次重组都无条件在主线程同步走
+// PackageManager.getApplicationIcon（AdaptiveIconDrawable 解析较重），长列表快速滑动
+// 在低端机有卡顿风险。按 packageName 缓存 ConstantState（newDrawable 派生独立实例，
+// 避免同一 Drawable 实例被多个不同尺寸的 ImageView 共享导致的 bounds 互相覆盖）；
+// 查询失败（包被卸载/未安装）记入负缓存，避免滚动重建时对同一包反复 binder 查询。
+// 条数上限 128（单张应用图标很小，按条数封顶即可，与 MapCoordinateUtils 位图缓存同策略）。
+private const val APP_ICON_CACHE_MAX_ENTRIES = 128
+private val appIconCache = LruCache<String, Drawable.ConstantState>(APP_ICON_CACHE_MAX_ENTRIES)
+private val appIconLookupFailed: MutableSet<String> =
+    java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+
+/** 按 packageName 取应用图标：优先命中缓存，未命中才走 PackageManager（主线程同步） */
+private fun getAppIconCached(context: Context, packageName: String): Drawable? {
+    appIconCache.get(packageName)?.let { return it.newDrawable(context.resources) }
+    if (packageName in appIconLookupFailed) return null
+    return try {
+        val drawable = context.packageManager.getApplicationIcon(packageName)
+        // ConstantState 为 null 的极少数 Drawable 无法派生独立实例，不缓存，行为退回逐次查询
+        drawable.constantState?.let { appIconCache.put(packageName, it) }
+        drawable
+    } catch (e: Exception) {
+        appIconLookupFailed.add(packageName)
+        null
+    }
+}
+
 @Composable
 fun AppIconImage(packageName: String, modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -495,14 +537,18 @@ fun AppIconImage(packageName: String, modifier: Modifier = Modifier) {
         factory = { ctx ->
             android.widget.ImageView(ctx).apply {
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                // factory 先于 update 执行，直接走缓存取图并记录 tag，
+                // 让随后的 update 判定为"未变化"，避免首帧重复取图
+                setImageDrawable(getAppIconCached(ctx, packageName))
+                tag = packageName
             }
         },
         update = { imageView ->
-            try {
-                val icon = context.packageManager.getApplicationIcon(packageName)
-                imageView.setImageDrawable(icon)
-            } catch (e: Exception) {
-                imageView.setImageDrawable(null)
+            // 记录上次已设置的 packageName：仅变化时才查询并重设，
+            // 避免重组/LazyColumn 节点滚回视口重建时重复查询与重绘
+            if (imageView.tag != packageName) {
+                imageView.tag = packageName
+                imageView.setImageDrawable(getAppIconCached(context, packageName))
             }
         },
         modifier = modifier

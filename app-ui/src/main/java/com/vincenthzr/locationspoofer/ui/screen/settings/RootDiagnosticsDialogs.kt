@@ -284,10 +284,16 @@ fun RestartHookedAppsConfirmDialog(
                     )
 
                     Text(
-                        text = apps.joinToString("、") { it.appName },
+                        text = apps.joinToString(
+                            stringResource(R.string.restart_hooked_apps_app_list_separator)
+                        ) { it.appName },
                         fontSize = 12.5.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
-                        lineHeight = 18.sp
+                        lineHeight = 18.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
                     )
 
                     Row(

@@ -29,8 +29,12 @@ class NotificationStopReceiver : BroadcastReceiver(), KoinComponent {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.Main).launch {
             try {
-                if (!settingsRepository.isSpoofingActive && !motionController.state.value.active) {
-                    // 已经停了、只剩"交还真实位置"那几秒，立即结束，不再重新交还一次
+                val alreadyStopped = !settingsRepository.isSpoofingActive && !motionController.state.value.active
+                if (alreadyStopped) {
+                    // 已经停了、只剩"交还真实位置"那几秒，立即结束，不再重新交还一次；
+                    // 同时无条件补一次测试定位源撤销与服务停止：迟到的 ACTION_START 可能
+                    // 重新登记过测试源，这里统一收尾防残留
+                    locationRepository.stopSpoofing(context)
                     realLocationHandoff.finishNow()
                     return@launch
                 }
@@ -38,6 +42,9 @@ class NotificationStopReceiver : BroadcastReceiver(), KoinComponent {
                 motionController.onStopped()
                 locationRepository.stopSpoofing(context)
                 realLocationHandoff.start()
+            } catch (t: Throwable) {
+                // 与 BootCompletedReceiver 一致：停止失败不能让未捕获异常崩掉 App 进程
+                android.util.Log.e("NotificationStop", "Stop spoofing failed", t)
             } finally {
                 pendingResult.finish()
             }

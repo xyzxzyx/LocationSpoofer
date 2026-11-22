@@ -18,7 +18,11 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,7 +47,10 @@ import com.vincenthzr.locationspoofer.data.model.AppState
 import com.vincenthzr.locationspoofer.data.model.MapEngine
 import com.vincenthzr.locationspoofer.progress.AdaptationProgress
 import com.vincenthzr.locationspoofer.progress.AdaptationProgressSource
+import com.vincenthzr.locationspoofer.ui.screen.SemVer
 import com.vincenthzr.locationspoofer.vendor.VendorProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.vincenthzr.locationspoofer.ui.screen.LANGUAGES
 import com.vincenthzr.locationspoofer.ui.screen.UpdateCheckCard
 import com.vincenthzr.locationspoofer.ui.screen.isNewerVersion
@@ -73,9 +80,12 @@ fun InfoTab(
     val currentVersion = BuildConfig.VERSION_NAME
     val targetReleases = remember(updateUiState?.releases, uiState.checkBetaUpdates) {
         val list = updateUiState?.releases ?: emptyList()
-        if (uiState.checkBetaUpdates) list else list.filter { !it.isPrerelease }
+        val filtered = if (uiState.checkBetaUpdates) list else list.filter { !it.isPrerelease }
+        // /releases 的返回顺序不保证版本降序（先发新版、后给旧分支补发热修时旧版会排在前面），
+        // 按 SemVer 取版本号最大者当"最新版"；解析失败的条目排到最后，不参与最新版判定
+        filtered.maxByOrNull { SemVer.parse(it.versionName) ?: SemVer(major = -1) }
     }
-    val latestRelease = targetReleases.firstOrNull()
+    val latestRelease = targetReleases
     val hasNewVersion = remember(targetReleases) {
         latestRelease != null && isNewerVersion(latestRelease.versionName, currentVersion)
     }
@@ -86,15 +96,21 @@ fun InfoTab(
     val statusPartial = stringResource(R.string.progress_status_partial)
     val statusBroken = stringResource(R.string.progress_status_broken)
     val statusUnverified = stringResource(R.string.progress_status_unverified)
-    val adaptationStatusChip = remember(statusVerified, statusPartial, statusBroken, statusUnverified) {
-        val markdown = AdaptationProgressSource(progressContext).local().markdown
-        val family = VendorProfile.current.family
-        when (AdaptationProgress.findGlobalSystem(markdown, family.progressKeywords)?.status) {
-            AdaptationProgress.Status.VERIFIED -> statusVerified
-            AdaptationProgress.Status.PARTIAL -> statusPartial
-            AdaptationProgress.Status.BROKEN -> statusBroken
-            else -> statusUnverified
+    // 加载完成前先显示"未验证"占位；AdaptationProgressSource 的 init 会删旧缓存文件、local() 会读 assets，
+    // 都是磁盘 IO，必须放在 IO 线程，不能在组合期（remember 计算块）里同步做
+    var adaptationStatusChip by remember(statusUnverified) { mutableStateOf(statusUnverified) }
+    LaunchedEffect(progressContext, statusVerified, statusPartial, statusBroken, statusUnverified) {
+        val chip = withContext(Dispatchers.IO) {
+            val markdown = AdaptationProgressSource(progressContext).local().markdown
+            val family = VendorProfile.current.family
+            when (AdaptationProgress.findGlobalSystem(markdown, family.progressKeywords)?.status) {
+                AdaptationProgress.Status.VERIFIED -> statusVerified
+                AdaptationProgress.Status.PARTIAL -> statusPartial
+                AdaptationProgress.Status.BROKEN -> statusBroken
+                else -> statusUnverified
+            }
         }
+        adaptationStatusChip = chip
     }
 
     // 获取当前地图引擎名称

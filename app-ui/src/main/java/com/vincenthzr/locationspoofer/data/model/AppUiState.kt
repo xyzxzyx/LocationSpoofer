@@ -168,6 +168,8 @@ data class AppState(
     val mapConfirmedPoint: Pair<Double, Double>? = null,
     val amapApiKey: String = "",
     val baiduApiKey: String = "",
+    /** 百度个性化地图样式 ID（B3-F4）：与创建它的账号 ak 绑定，用户自填 ak 时暗色样式须一并配置 */
+    val baiduCustomStyleId: String = "",
     val googleApiKey: String = "",
     val wigleToken: String = "",
     val opencellidToken: String = "",

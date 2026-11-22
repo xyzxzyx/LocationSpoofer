@@ -21,9 +21,11 @@ class AdaptationProgressSource(context: Context) {
     }
 
     fun local(): Document {
+        // 只缓存非空结果：assets 读取失败/为空时不写入缓存，保持 null，下次调用重新尝试读取，
+        // 避免把一次瞬时失败的空串永久固化进伴生对象级缓存
         val markdown = bundledMarkdown ?: runCatching {
             appContext.assets.open(FILE_NAME).bufferedReader().use { it.readText() }
-        }.getOrDefault("").also { bundledMarkdown = it }
+        }.getOrNull()?.takeIf { it.isNotEmpty() }?.also { bundledMarkdown = it } ?: ""
         return Document(markdown)
     }
 

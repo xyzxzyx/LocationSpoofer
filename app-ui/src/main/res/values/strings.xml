@@ -51,8 +51,11 @@
     <string name="close">Close</string>
     <string name="delete">Delete</string>
     <string name="search">Search</string>
-    <string name="overlay_permission_required">Allow "Display over other apps", then open the floating joystick again</string>
-    <string name="overlay_permission_on_launch">The floating joystick needs "Display over other apps". Please allow it on the next screen</string>
+    <string name="overlay_permission_required">Allow \"Display over other apps\", then open the floating joystick again</string>
+    <string name="overlay_permission_on_launch">The floating joystick needs \"Display over other apps\". Please allow it on the next screen</string>
+    <string name="background_location_denied_title">Background location not granted</string>
+    <string name="background_location_denied_text">Android 10+ requires allowing location \"all the time\" in system settings for this app. Open the app info page and set location permission to \"Allow all the time\".</string>
+    <string name="background_location_open_settings">Open settings</string>
     <string name="motion_realism_title">Motion Realism</string>
     <string name="motion_realism_desc">Make speed, cadence, altitude and motion sensor data look human</string>
     <string name="realism_level_title">Randomness</string>
@@ -139,6 +142,7 @@
     <string name="restart_hooked_apps_confirm_button">Confirm Restart</string>
     <string name="restart_hooked_apps_done">Restarted %1$d app(s). Please reopen them to verify.</string>
     <string name="restart_hooked_apps_empty">No apps are selected for system-level simulation, and no extra apps are checked in the LSPosed scope.</string>
+    <string name="restart_hooked_apps_app_list_separator">", "</string>
     <string name="copy_diagnostic_info">Copy diagnostic info</string>
     <string name="initializing_env">Initializing environment...</string>
     <string name="select_language">Select Language</string>
@@ -155,12 +159,16 @@
     <string name="custom_amap_key_hint">Enter your AMap API Key</string>
     <string name="custom_baidu_key">Baidu Map API Key</string>
     <string name="custom_baidu_key_hint">Enter your Baidu Map API Key</string>
+    <string name="custom_baidu_style_id">Baidu Personalized Map Style ID</string>
+    <string name="custom_baidu_style_id_hint">Optional, for dark mode; bound to the account of the API Key above</string>
+    <string name="baidu_dark_style_load_failed">Baidu dark map style failed to load; showing fallback dark layer</string>
     <string name="custom_google_key">Google Search / Routes API Key</string>
     <string name="custom_google_key_hint">Enter a key with Places API (New) and Routes API enabled</string>
     <string name="google_key_required_hint">Enter your Google Search / Routes API Key in Settings → Map config before searching with Google Maps</string>
     <string name="copy">Copy</string>
     <string name="copied_to_clipboard">Copied to clipboard</string>
-    <string name="restart_required_hint">Changes to the API Key require restarting the app to take full effect.</string>
+    <string name="restart_required_hint">Changes to the Google API Key require restarting the app to take full effect.</string>
+    <string name="route_point_limit_reached">Route point limit reached; further points will not be added</string>
     <string name="check_updates">Check for Updates</string>
     <string name="check_updates_desc">Get latest version from GitHub</string>
     <string name="download">Download</string>
@@ -223,6 +231,8 @@
     <string name="others_header">Other Changes</string>
     <string name="route_name">Route Name</string>
     <string name="save_success">Saved successfully!</string>
+    <string name="route_name_duplicate">A route with this name already exists. Pick another name.</string>
+    <string name="route_save_failed">Failed to save route. Please try again.</string>
     <string name="route_library">Route Library</string>
     <string name="no_saved_routes">No saved routes</string>
     <string name="route_nodes_count">%d points</string>
@@ -236,6 +246,8 @@
     <string name="token_status_invalid">invalid</string>
     <string name="token_status_empty">not set</string>
     <string name="token_status_network">server unreachable, not checked</string>
+    <string name="token_status_rate_limited">server rate limit reached (429), not checked</string>
+    <string name="token_status_server_error">server error (5xx), not checked</string>
     <string name="token_status_wigle_format">wrong format; enter “Encoded for use” under Show my token on your account page</string>
     <string name="online_wifi_found">%1$s: got %2$d nearby Wi-Fi networks</string>
     <string name="online_cell_found">%1$s: got %2$d nearby cell towers</string>
@@ -261,7 +273,7 @@
     <string name="map_engine_amap">AMap</string>
     <string name="map_engine_baidu">Baidu Map</string>
     <string name="map_engine_google">Google Maps</string>
-    <string name="located_to_saved_point">Located to favorite "%s"</string>
+    <string name="located_to_saved_point">Located to favorite \"%s\"</string>
     <string name="starting_ellipsis">Starting...</string>
     <string name="new_version_available_badge">New version v%s available</string>
     <string name="no_matching_local_data">No matching local data found</string>
@@ -273,7 +285,7 @@
     <string name="selected_waypoints_count">%d waypoints selected</string>
     <string name="total_saved_routes">%d saved routes total</string>
     <string name="add_points_save_hint">Add waypoints and click Save to store planned route</string>
-    <string name="loaded_route">Loaded route "%s"</string>
+    <string name="loaded_route">Loaded route \"%s\"</string>
     <string name="add_start_point">Add Start Point</string>
     <string name="add_nth_point">Add Point %d</string>
     <string name="reselect">Reselect</string>
@@ -318,6 +330,7 @@
     <string name="install_new_version">Install New Version</string>
     <string name="downloading_progress">Downloading update (%d%%)</string>
     <string name="update_download_failed">Download failed: %s. Check your network and try again</string>
+    <string name="update_install_manual_hint">No app found to install the update. Please install the downloaded APK manually: %s</string>
     <string name="update_now_64">Update Now (64-bit)</string>
     <string name="update_now">Update Now</string>
     <string name="download_32_compat">32-bit Compatibility Package</string>
@@ -348,7 +361,7 @@
     <string name="total_collected_data_count">%d records collected total</string>
     <string name="manage_data_empty_desc">Data collected on Location or Route tabs will appear here</string>
     <string name="delete_data_title">Delete Collected Data</string>
-    <string name="delete_data_confirm_format">Are you sure you want to delete "%s"? Associated cell/Wi-Fi/Bluetooth signatures will also be removed.</string>
+    <string name="delete_data_confirm_format">Are you sure you want to delete \"%s\"? Associated cell/Wi-Fi/Bluetooth signatures will also be removed.</string>
     <string name="coord_record_title">Coordinate Record</string>
     <string name="edit">Edit</string>
     <string name="slide_left_hint">Swipe Left</string>
@@ -363,8 +376,11 @@
     <string name="engine_baidu_short">Baidu</string>
     <string name="engine_google_short">Google</string>
     <string name="reading_signature">Reading signature...</string>
+    <string name="signature_read_failed">Failed to read signature</string>
     <string name="env_datasource_tokens_title">Environment Data Source Tokens</string>
     <string name="env_datasource_tokens_desc">Used for online retrieval of nearby cell tower and Wi-Fi signals</string>
+    <string name="token_show">Show token</string>
+    <string name="token_hide">Hide token</string>
     <string name="run_mode_title">Run mode and adaptation</string>
     <string name="run_mode_desc">Root or no-root, permission checks and adaptation progress</string>
     <string name="run_mode_chip_root">Root</string>
@@ -426,13 +442,12 @@
     <string name="route_plan_failed_fallback_straight">Route planning failed, falling back to straight-line simulation</string>
     <string name="route_request_exception">Route request error: %s</string>
     <string name="amap_api_exception_format">AMap API error (code: %1$d): %2$s</string>
-    <string name="amap_quota_exhausted_fallback_format">AMap API call failed (quota exhausted), falling back to straight-line simulation!
-Error details: %s</string>
+    <string name="amap_quota_exhausted_fallback_format">AMap API call failed (quota exhausted), falling back to straight-line simulation!\nError details: %s</string>
     <string name="amap_search_failed_quota">AMap Search API call failed (quota might be exhausted), please check console or update Key!</string>
     <string name="amap_search_failed_code_format">AMap search failed (error code: %d)</string>
     <string name="amap_search_exception_format">AMap search exception (quota might be exhausted): %s</string>
 
-    <string name="no_saved_locations_card_hint">No saved locations. Tap "Save" above to bookmark.</string>
+    <string name="no_saved_locations_card_hint">No saved locations. Tap \"Save\" above to bookmark.</string>
     <string name="saved_locations_card_title">Saved Locations</string>
     <string name="delete_saved_location_short">Delete</string>
 
@@ -445,6 +460,15 @@ Error details: %s</string>
     <string name="wifi_ssid_label">Wi-Fi Name (SSID)</string>
     <string name="wifi_ssid_hint">e.g. MyHome_5G</string>
     <string name="wifi_bssid_label">MAC Address (BSSID)</string>
+    <string name="wifi_bssid_invalid">Invalid MAC. Use the form XX:XX:XX:XX:XX:XX (hexadecimal)</string>
+    <string name="wifi_bssid_empty">BSSID is required and cannot be empty</string>
+    <string name="bt_input_invalid">Invalid MAC or scan record. MAC is 12 hex digits; scan record must be whole bytes</string>
+    <string name="signal_strength_very_strong">%1$d Very strong</string>
+    <string name="signal_strength_good">%1$d Good</string>
+    <string name="signal_strength_fair">%1$d Fair</string>
+    <string name="signal_strength_weak">%1$d Weak</string>
+    <string name="cell_input_invalid">Value out of range for this radio type — fix it before saving</string>
+    <string name="cell_nci_label">NCI (NR identity, up to 36 bits)</string>
     <string name="wifi_bssid_hint">e.g. AA:BB:CC:11:22:33</string>
     <string name="wifi_level_label">Signal Strength (RSSI: %1$d dBm)</string>
     <string name="wifi_freq_label">Frequency</string>
@@ -553,6 +577,7 @@ Error details: %s</string>
     <string name="collection_route_add_point">Add waypoint</string>
     <string name="collection_route_done">Done</string>
     <string name="collection_route_undo">Undo</string>
+    <string name="collection_route_map_loading">Waiting for map to load…</string>
     <string name="collection_route_edit_drawing">Edit route</string>
     <string name="collection_route_start">Start route collection</string>
     <string name="collection_route_center">Waypoint crosshair</string>
@@ -568,6 +593,8 @@ Error details: %s</string>
     <string name="user_api_key_required_hint">No map API keys are bundled. Apply for your own key on each map platform and enter it here. The package name and SHA1 needed for the application are on the Environment &amp; Signature page. Auto mode uses AMap, or Baidu Map when no AMap key is set; map display, search and route planning all use the same provider. Google route planning needs the Routes API enabled for the key.</string>
     <string name="map_key_missing_hint">No %1$s API Key set, so search and route planning will not work. Enter it in Settings → Map config.</string>
     <string name="route_plan_no_key">No AMap, Baidu or Google key set, cannot plan a real route. Using straight-line simulation.</string>
+    <string name="route_need_more_points">Route “%1$s” needs at least 2 points and cannot be loaded</string>
+    <string name="route_delete_not_found">Route “%1$s” no longer exists</string>
     <string name="route_travel_walk">Walking route</string>
     <string name="route_travel_drive">Driving route</string>
     <string name="map_key_missing_auto_hint">No map API key set yet, so search and route planning will not work. Enter an AMap or Baidu Map API Key in Settings → Map config.</string>

@@ -11,6 +11,7 @@ import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.util.fastFirstOrNull
+import kotlinx.coroutines.CancellationException
 
 suspend fun PointerInputScope.inspectDragGestures(
     onDragStart: (down: PointerInputChange) -> Unit = {},
@@ -18,23 +19,42 @@ suspend fun PointerInputScope.inspectDragGestures(
     onDragCancel: () -> Unit = {},
     onDrag: (change: PointerInputChange, dragAmount: Offset) -> Unit
 ) {
-    awaitEachGesture {
-        val initialDown = awaitFirstDown(false, PointerEventPass.Initial)
+    // 手势是否已开始且尚未上报 end/cancel。
+    // pointerInput 协程在手势进行中被取消时（如挂载该 modifier 的节点 detach、
+    // density/viewConfiguration 变化触发 reset），awaitEachGesture 的用户块会以
+    // CancellationException 中途退出，走不到块尾的 end/cancel 上报；此时必须补发
+    // 一次 onDragCancel，否则调用方（DampedDragAnimation）会停留在 pressed 状态。
+    var dragInProgress = false
+    try {
+        awaitEachGesture {
+            val initialDown = awaitFirstDown(false, PointerEventPass.Initial)
 
-        val down = awaitFirstDown(false)
+            val down = awaitFirstDown(false)
 
-        onDragStart(down)
-        onDrag(initialDown, Offset.Zero)
-        val upEvent =
-            drag(
-                pointerId = initialDown.id,
-                onDrag = { onDrag(it, it.positionChange()) }
-            )
-        if (upEvent == null) {
-            onDragCancel()
-        } else {
-            onDragEnd(upEvent)
+            onDragStart(down)
+            dragInProgress = true
+            onDrag(initialDown, Offset.Zero)
+            val upEvent =
+                drag(
+                    pointerId = initialDown.id,
+                    onDrag = { onDrag(it, it.positionChange()) }
+                )
+            if (upEvent == null) {
+                onDragCancel()
+                dragInProgress = false
+            } else {
+                onDragEnd(upEvent)
+                dragInProgress = false
+            }
         }
+    } catch (e: CancellationException) {
+        // 手势已开始且尚未上报 end/cancel 时补发一次 onDragCancel；手势间隙
+        // （尚未 onDragStart）被取消不补发。取消异常必须重抛，保持结构化取消语义。
+        if (dragInProgress) {
+            onDragCancel()
+            dragInProgress = false
+        }
+        throw e
     }
 }
 

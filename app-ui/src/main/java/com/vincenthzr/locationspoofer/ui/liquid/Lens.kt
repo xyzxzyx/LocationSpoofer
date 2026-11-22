@@ -106,10 +106,37 @@ float sdRoundedRect(float2 coord, float2 halfSize, float radius) {
 float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {
     float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
     if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
-        return sign(coord) * normalize(max(cornerCoord, 0.0));
+        float2 m = max(cornerCoord, 0.0);
+        if (length(m) > 0.0) {
+            return sign(coord) * normalize(m);
+        }
+        // Degenerate point (m == 0, e.g. the horizontal midline of a capsule):
+        // normalize(m) would be 0 * inversesqrt(0) = NaN in AGSL, and sign(coord)
+        // is 0 along the degenerate axis. Fall back to a deterministic unit
+        // gradient along that axis, matching the neighboring regions.
+        float sx = sign(coord.x);
+        float sy = sign(coord.y);
+        if (sx == 0.0) {
+            sx = 1.0;
+        }
+        if (sy == 0.0) {
+            sy = 1.0;
+        }
+        if (cornerCoord.y < cornerCoord.x) {
+            return float2(sx, 0.0);
+        }
+        return float2(0.0, sy);
     } else {
         float gradX = step(cornerCoord.y, cornerCoord.x);
-        return sign(coord) * float2(gradX, 1.0 - gradX);
+        float2 g = float2(gradX, 1.0 - gradX);
+        float2 result = sign(coord) * g;
+        if (result.x == 0.0 && result.y == 0.0) {
+            // sign(coord) zeroed the gradient (coord on a midline or at the
+            // exact center), which would NaN the outer normalize(). Return the
+            // deterministic unit direction along the degenerate axis instead.
+            return g;
+        }
+        return result;
     }
 }
 """
@@ -143,7 +170,11 @@ half4 main(float2 coord) {
 
     float d = circleMap(1.0 - -sd / refractionHeight) * refractionAmount;
     float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
-    float2 grad = normalize(gradSdRoundedRect(centeredCoord, halfSize, gradRadius) + depthEffect * normalize(centeredCoord));
+    // Guard against normalize((0,0)) = NaN at the exact center: the depth
+    // direction is undefined there, so a zero vector is the correct semantics.
+    float lenC = length(centeredCoord);
+    float2 centerDir = lenC > 0.0 ? centeredCoord / lenC : float2(0.0);
+    float2 grad = normalize(gradSdRoundedRect(centeredCoord, halfSize, gradRadius) + depthEffect * centerDir);
 
     float2 refractedCoord = coord + d * grad;
     return content.eval(refractedCoord);
@@ -180,7 +211,11 @@ half4 main(float2 coord) {
 
     float d = circleMap(1.0 - -sd / refractionHeight) * refractionAmount;
     float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
-    float2 grad = normalize(gradSdRoundedRect(centeredCoord, halfSize, gradRadius) + depthEffect * normalize(centeredCoord));
+    // Guard against normalize((0,0)) = NaN at the exact center: the depth
+    // direction is undefined there, so a zero vector is the correct semantics.
+    float lenC = length(centeredCoord);
+    float2 centerDir = lenC > 0.0 ? centeredCoord / lenC : float2(0.0);
+    float2 grad = normalize(gradSdRoundedRect(centeredCoord, halfSize, gradRadius) + depthEffect * centerDir);
 
     float2 refractedCoord = coord + d * grad;
     float dispersionIntensity = chromaticAberration * ((centeredCoord.x * centeredCoord.y) / (halfSize.x * halfSize.y));

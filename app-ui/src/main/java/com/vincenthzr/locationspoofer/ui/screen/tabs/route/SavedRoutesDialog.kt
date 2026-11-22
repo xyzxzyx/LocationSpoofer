@@ -14,6 +14,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,6 +26,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
 import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.data.model.AppState
 import com.vincenthzr.locationspoofer.ui.components.AppMapController
@@ -46,6 +48,8 @@ fun SavedRoutesDialog(
     // 带动态参数的格式串：hoist 模板后在回调里 .format(...)（lint: LocalContextGetResourceValueCall）
     val loadedRouteTemplate = stringResource(R.string.loaded_route)
     val density = LocalDensity.current
+    // loadSavedRoute 是挂起函数（运行中要先等旧会话彻底停止），onClick 里用组合作用域启动
+    val scope = rememberCoroutineScope()
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -153,8 +157,12 @@ fun SavedRoutesDialog(
                         items(uiState.savedRoutes) { route ->
                             Surface(
                                 onClick = {
-                                    viewModel.loadSavedRoute(route)
-                                    if (route.points.size >= 2) {
+                                    scope.launch {
+                                        // 载入结果分支：被拒（<2 点，VM 已弹拒绝提示）时不动地图、
+                                        // 不提示成功、不关弹窗，让用户另选其他路线
+                                        val loaded = viewModel.loadSavedRoute(route)
+                                        if (!loaded) return@launch
+                                        // 确认载入成功后才做地图动画、关窗与成功提示
                                         val padLeft = with(density) { 36.dp.roundToPx() }
                                         val padTop = with(density) { 80.dp.roundToPx() }
                                         val padRight = with(density) { 36.dp.roundToPx() }
@@ -169,21 +177,13 @@ fun SavedRoutesDialog(
                                             paddingRight = padRight,
                                             paddingBottom = padBottom
                                         )
-                                    } else {
-                                        route.points.firstOrNull()?.let { firstPoint ->
-                                            mapController?.animateCamera(
-                                                firstPoint.lat,
-                                                firstPoint.lng,
-                                                17.5f
-                                            )
-                                        }
+                                        onDismiss()
+                                        Toast.makeText(
+                                            context,
+                                            loadedRouteTemplate.format(route.name),
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     }
-                                    onDismiss()
-                                    Toast.makeText(
-                                        context,
-                                        loadedRouteTemplate.format(route.name),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
                                 },
                                 shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),

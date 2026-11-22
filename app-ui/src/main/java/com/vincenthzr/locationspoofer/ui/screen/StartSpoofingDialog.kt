@@ -9,6 +9,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -22,21 +26,43 @@ import com.vincenthzr.locationspoofer.ui.theme.AccentGreen
 import com.vincenthzr.locationspoofer.ui.theme.AccentOrange
 import com.vincenthzr.locationspoofer.ui.theme.AppColors
 
+/**
+ * "开始模拟"弹窗点确认时一次性提交的模拟选项（五个开关 + 海拔/变化范围 + 卫星数）。
+ * 弹窗内编辑的是本地副本，只有确认才经 [com.vincenthzr.locationspoofer.viewmodel.commitSpoofingDialogOptions]
+ * 落库；取消直接丢弃副本，全局状态与 settingsRepository 都不留痕。
+ */
+data class StartSpoofingOptions(
+    val mockWifi: Boolean,
+    val mockCell: Boolean,
+    val mockBluetooth: Boolean,
+    val enableJitter: Boolean,
+    val restartAppsOnSpoof: Boolean,
+    val altitudeInput: String,
+    val altitudeVariationM: Int,
+    val satelliteCountInput: String
+)
+
 @Composable
 fun StartSpoofingDialog(
     uiState: AppState,
     isDark: Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
-    onToggleWifi: () -> Unit,
-    onToggleCell: () -> Unit,
-    onToggleBluetooth: () -> Unit,
-    onToggleJitter: () -> Unit,
-    onToggleRestartApps: () -> Unit,
-    onAltitudeChange: (String) -> Unit,
-    onAltitudeVariationChange: (Int) -> Unit,
-    onSatelliteCountChange: (String) -> Unit
+    onConfirmOptions: (StartSpoofingOptions) -> Unit
 ) {
+    // 弹窗本地副本：进入弹窗时对五个开关与海拔/卫星数输入做快照，此后编辑只改副本。
+    // 有本地数据(canMock*)的 mock 项默认置开——原"打开弹窗时默认开启"的语义，现在只作用于
+    // 副本初始值，不再即时写全局状态/落盘。点"开始模拟"经 onConfirmOptions 一次性提交；
+    // 取消（按钮或点外部 onDismissRequest）丢弃副本，不落任何痕迹。
+    var mockWifi by remember { mutableStateOf(uiState.mockWifi || uiState.canMockWifi) }
+    var mockCell by remember { mutableStateOf(uiState.mockCell || uiState.canMockCell) }
+    var mockBluetooth by remember { mutableStateOf(uiState.mockBluetooth || uiState.canMockBluetooth) }
+    var enableJitter by remember { mutableStateOf(uiState.enableJitter) }
+    var restartAppsOnSpoof by remember { mutableStateOf(uiState.restartAppsOnSpoof) }
+    var altitudeInput by remember { mutableStateOf(uiState.altitudeInput) }
+    var altitudeVariationM by remember { mutableStateOf(uiState.altitudeVariationM) }
+    var satelliteCountInput by remember { mutableStateOf(uiState.satelliteCountInput) }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.DialogProperties(
@@ -102,7 +128,7 @@ fun StartSpoofingDialog(
                                 fontSize = 15.sp,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
-                            Switch(checked = uiState.mockWifi, onCheckedChange = { onToggleWifi() })
+                            Switch(checked = mockWifi, onCheckedChange = { mockWifi = it })
                         }
                     }
 
@@ -126,7 +152,7 @@ fun StartSpoofingDialog(
                                 fontSize = 15.sp,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
-                            Switch(checked = uiState.mockCell, onCheckedChange = { onToggleCell() })
+                            Switch(checked = mockCell, onCheckedChange = { mockCell = it })
                         }
                     }
 
@@ -151,8 +177,8 @@ fun StartSpoofingDialog(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Switch(
-                                checked = uiState.mockBluetooth,
-                                onCheckedChange = { onToggleBluetooth() })
+                                checked = mockBluetooth,
+                                onCheckedChange = { mockBluetooth = it })
                         }
                     }
                     Row(
@@ -174,7 +200,7 @@ fun StartSpoofingDialog(
                             fontSize = 15.sp,
                             color = MaterialTheme.colorScheme.onBackground
                         )
-                        Switch(checked = uiState.enableJitter, onCheckedChange = { onToggleJitter() })
+                        Switch(checked = enableJitter, onCheckedChange = { enableJitter = it })
                     }
 
                     if (!uiState.isMockMode) {
@@ -198,23 +224,23 @@ fun StartSpoofingDialog(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Switch(
-                                checked = uiState.restartAppsOnSpoof,
-                                onCheckedChange = { onToggleRestartApps() })
+                                checked = restartAppsOnSpoof,
+                                onCheckedChange = { restartAppsOnSpoof = it })
                         }
                     }
 
                     Spacer(Modifier.height(8.dp))
                     AltitudeSettingsCard(
-                        altitudeInput = uiState.altitudeInput,
-                        variationM = uiState.altitudeVariationM,
-                        onAltitudeChange = onAltitudeChange,
-                        onVariationChange = onAltitudeVariationChange
+                        altitudeInput = altitudeInput,
+                        variationM = altitudeVariationM,
+                        onAltitudeChange = { altitudeInput = it },
+                        onVariationChange = { altitudeVariationM = it }
                     )
                     if (!uiState.isMockMode) {
                         Spacer(Modifier.height(8.dp))
                         androidx.compose.material3.OutlinedTextField(
-                            value = uiState.satelliteCountInput,
-                            onValueChange = onSatelliteCountChange,
+                            value = satelliteCountInput,
+                            onValueChange = { satelliteCountInput = it },
                             label = { Text(stringResource(R.string.satellite_count), fontSize = 12.sp) },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
@@ -239,7 +265,22 @@ fun StartSpoofingDialog(
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        onClick = onConfirm,
+                        onClick = {
+                            // 确认才把副本一次性提交（接线处落库并同步运行中配置），再启动模拟
+                            onConfirmOptions(
+                                StartSpoofingOptions(
+                                    mockWifi = mockWifi,
+                                    mockCell = mockCell,
+                                    mockBluetooth = mockBluetooth,
+                                    enableJitter = enableJitter,
+                                    restartAppsOnSpoof = restartAppsOnSpoof,
+                                    altitudeInput = altitudeInput,
+                                    altitudeVariationM = altitudeVariationM,
+                                    satelliteCountInput = satelliteCountInput
+                                )
+                            )
+                            onConfirm()
+                        },
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
                     ) {

@@ -1,6 +1,8 @@
 package com.vincenthzr.locationspoofer.ui.components.map
 
 import android.content.Context
+import android.util.Log
+import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -16,9 +18,13 @@ import com.vincenthzr.locationspoofer.ui.components.AppMapController
 import com.vincenthzr.locationspoofer.ui.components.AppMapMarker
 import com.vincenthzr.locationspoofer.ui.components.MarkerType
 
+private const val TAG = "BaiduMapEngineAdapter"
+
 class BaiduMapControllerImpl(
     private val map: BaiduMap,
     private val mapView: TextureMapView,
+    /** 兜底暗色覆盖层的宿主容器（TextureMapView 外层的 FrameLayout），可为 null（如单测桩） */
+    private val overlayHost: android.view.ViewGroup?,
     private val context: Context
 ) : AppMapController {
     private var isDarkMode: Boolean = false
@@ -28,25 +34,107 @@ class BaiduMapControllerImpl(
         isDarkMode = isDark
         val customStyleOptions = com.baidu.mapapi.map.MapCustomStyleOptions()
         if (isDark) {
-            customStyleOptions.customStyleId("ed7541b0077ffda0205ff36f2a5633b1")
-            mapView.setMapCustomStyle(
-                customStyleOptions,
-                object : com.baidu.mapapi.map.CustomMapStyleCallBack {
-                    override fun onPreLoadLastCustomMapStyle(p0: String?): Boolean = false
-                    override fun onCustomMapStyleLoadSuccess(p0: Boolean, p1: String?): Boolean =
-                        true
+            // B3-F4：个性化样式 ID 与创建它的账号 ak 绑定，写死一个必然对用户自填的 ak 失效。
+            // 优先用设置页里随百度 ak 一并配置的样式 ID；未配置时走"绝对黑色矩阵图层"兜底暗色——
+            // 不依赖任何在线样式，保证暗色模式永远可感知（地图变暗），而不是静默保持亮色。
+            val styleId = readBaiduCustomStyleId(context)
+            if (styleId.isNotBlank()) {
+                customStyleOptions.customStyleId(styleId)
+                mapView.setMapCustomStyle(
+                    customStyleOptions,
+                    object : com.baidu.mapapi.map.CustomMapStyleCallBack {
+                        override fun onPreLoadLastCustomMapStyle(p0: String?): Boolean = false
+                        override fun onCustomMapStyleLoadSuccess(p0: Boolean, p1: String?): Boolean =
+                            true
 
-                    override fun onCustomMapStyleLoadFailed(
-                        p0: Int,
-                        p1: String?,
-                        p2: String?
-                    ): Boolean = false
-                })
-            mapView.setMapCustomStyleEnable(true)
+                        override fun onCustomMapStyleLoadFailed(
+                            p0: Int,
+                            p1: String?,
+                            p2: String?
+                        ): Boolean {
+                            // B3-F4：加载失败不能再静默——至少记日志并给用户可见提示，
+                            // 否则暗色失效用户完全无感知（地图悄悄保持亮色）。
+                            // Toast 必须在主线程弹，SDK 回调线程没有文档保证，统一 post 到主 Looper
+                            Log.w(
+                                TAG,
+                                "Baidu custom map style load failed: errorCode=$p0, message=$p1, styleId=$p2"
+                            )
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(
+                                        com.vincenthzr.locationspoofer.ui.R.string.baidu_dark_style_load_failed
+                                    ),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                // 在线样式失败时同样上兜底暗色层，保证暗色始终可感知
+                                applyFallbackDarkOverlay()
+                            }
+                            return false
+                        }
+                    })
+                mapView.setMapCustomStyleEnable(true)
+            } else {
+                // 无样式 ID：用本地覆盖层做免账号暗色兜底（见 applyFallbackDarkOverlay）
+                applyFallbackDarkOverlay()
+            }
         } else {
             mapView.setMapCustomStyleEnable(false)
+            removeFallbackDarkOverlay()
         }
         setMapType(currentMapType)
+    }
+
+    /** 读取设置页里与百度 ak 一并配置的个性化样式 ID（B3-F4） */
+    private fun readBaiduCustomStyleId(context: Context): String = try {
+        context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+            .getString("baidu_custom_style_id", "") ?: ""
+    } catch (e: Exception) {
+        Log.w(TAG, "read baidu_custom_style_id failed", e)
+        ""
+    }
+
+    /**
+     * 免账号暗色兜底：在地图外层容器上叠一个半透明黑色层。
+     * 百度"个性化样式"必须用开发者控制台创建、与账号 ak 绑定，本地没有可内置的官方暗色样式文件，
+     * 无法走 setCustomStyleFilePathAndMode 本地样式回退；覆盖层不依赖任何在线资源，
+     * 保证没配样式 ID 的用户也能立刻感知暗色模式已生效。
+     *
+     * 注意：不能把覆盖层 addView 进 TextureMapView——本仓 SDK 8.2.0 的 TextureMapView.addView
+     * 对非 MapViewLayoutParams 的调用是 no-op（javap 反编译已核实），所以挂到外层 FrameLayout 上。
+     */
+    private var darkCoverView: android.view.View? = null
+
+    private fun applyFallbackDarkOverlay() {
+        val host = overlayHost ?: return
+        host.post {
+            if (darkCoverView == null) {
+                darkCoverView = android.view.View(context).apply {
+                    setBackgroundColor(0xB3000000.toInt())
+                    isClickable = false
+                    isFocusable = false
+                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+            }
+            darkCoverView?.let { cover ->
+                if (cover.parent == null) {
+                    host.addView(
+                        cover,
+                        android.view.ViewGroup.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                }
+                cover.bringToFront()
+            }
+        }
+    }
+
+    private fun removeFallbackDarkOverlay() {
+        val cover = darkCoverView ?: return
+        darkCoverView = null
+        (cover.parent as? android.view.ViewGroup)?.removeView(cover)
     }
 
     override fun clear() {
@@ -224,6 +312,10 @@ class BaiduMapControllerImpl(
     }
 
     override fun disableUiControls() {
+        // B1-X2：隐藏百度自带的 +/- 缩放按钮（与 AMap/Google 的 isZoomControlsEnabled=false 对齐）。
+        // 注意不能用 map.uiSettings.isZoomEnabled——本仓 SDK 8.2.0 的 UiSettings 没有该属性（javap 已核实），
+        // TextureMapView.showZoomControls(boolean) 才是正确 API
+        mapView.showZoomControls(false)
         map.uiSettings.isZoomGesturesEnabled = true
         map.uiSettings.isScrollGesturesEnabled = true
         map.uiSettings.isOverlookingGesturesEnabled = true
@@ -261,6 +353,12 @@ fun BaiduMapViewContainer(
         TextureMapView(context)
     }
 
+    // B3-F4：暗色兜底覆盖层需要一个宿主容器。TextureMapView.addView 对非 MapViewLayoutParams
+    // 的调用是 no-op（javap 反编译 SDK 8.2.0 核实），覆盖层不能塞进 mapView，包一层 FrameLayout
+    val mapHost = remember {
+        android.widget.FrameLayout(context).apply { addView(baiduMapView) }
+    }
+
     DisposableEffect(lifecycleOwner.lifecycle, baiduMapView) {
         // 销毁只在 onDispose 里做一次：界面关闭时 ON_DESTROY 和 onDispose 都会到，重复销毁会弄坏地图 SDK 的共享渲染状态，
         // 进程还活着时再打开界面，新地图就会停在空白或 SDK 默认的北京
@@ -287,10 +385,11 @@ fun BaiduMapViewContainer(
 
     AndroidView(
         factory = {
-            baiduMapView.apply {
-                setOnTouchListener { v, _ -> v.parent?.requestDisallowInterceptTouchEvent(true); false }
-                map.setOnMapLoadedCallback {
-                    val controller = BaiduMapControllerImpl(map, this, context)
+            mapHost.apply {
+                baiduMapView.setOnTouchListener { v, _ -> v.parent?.requestDisallowInterceptTouchEvent(true); false }
+                baiduMapView.map.setOnMapLoadedCallback {
+                    val controller =
+                        BaiduMapControllerImpl(baiduMapView.map, baiduMapView, mapHost, context)
                     onControllerCreated(controller)
                     controller.setDarkMode(isDark, context)
                     onMapReady(controller)

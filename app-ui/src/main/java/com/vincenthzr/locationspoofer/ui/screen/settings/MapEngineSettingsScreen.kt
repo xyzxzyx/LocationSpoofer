@@ -40,6 +40,7 @@ import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 import com.vincenthzr.locationspoofer.viewmodel.MainViewModel
 import com.vincenthzr.locationspoofer.viewmodel.setAmapApiKey
 import com.vincenthzr.locationspoofer.viewmodel.setBaiduApiKey
+import com.vincenthzr.locationspoofer.viewmodel.setBaiduCustomStyleId
 import com.vincenthzr.locationspoofer.viewmodel.setGoogleApiKey
 import com.vincenthzr.locationspoofer.viewmodel.setKeepLastMapPosition
 import com.vincenthzr.locationspoofer.viewmodel.setMapEngine
@@ -53,10 +54,15 @@ fun MapEngineSettingsScreen(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
-    // hoist 到组合期读取（lint: LocalContextGetResourceValueCall），回调里直接用
-    val restartRequiredHintText = stringResource(R.string.restart_required_hint)
+    // Google Key 仍需重启生效（B21-F1）：AMap/百度 Key 由 LocationApp.applyMapSdkKeys 即时重注册，
+    // Places 在进程启动期初始化且运行期不可重初始化，只有 Google Key 的变更保留重启提示
+    val googleKeyRestartHintText = stringResource(R.string.restart_required_hint)
     var localAmapApiKey by remember(uiState.amapApiKey) { mutableStateOf(uiState.amapApiKey) }
     var localBaiduApiKey by remember(uiState.baiduApiKey) { mutableStateOf(uiState.baiduApiKey) }
+    // B3-F4：百度个性化样式 ID 与创建它的账号 ak 绑定，随百度 ak 一并在此配置
+    var localBaiduCustomStyleId by remember(uiState.baiduCustomStyleId) {
+        mutableStateOf(uiState.baiduCustomStyleId)
+    }
     var localGoogleApiKey by remember(uiState.googleApiKey) { mutableStateOf(uiState.googleApiKey) }
 
     Box(
@@ -123,6 +129,8 @@ fun MapEngineSettingsScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
+                        .navigationBarsPadding()
+                        .imePadding()
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
@@ -234,6 +242,14 @@ fun MapEngineSettingsScreen(
                                 placeholder = stringResource(R.string.custom_baidu_key_hint),
                                 isDark = isDark
                             )
+                            // B3-F4：暗色模式依赖的个性化样式 ID，与上方百度 ak 同账号，一并配置
+                            ModernSettingsInput(
+                                label = stringResource(R.string.custom_baidu_style_id),
+                                value = localBaiduCustomStyleId,
+                                onValueChange = { localBaiduCustomStyleId = it },
+                                placeholder = stringResource(R.string.custom_baidu_style_id_hint),
+                                isDark = isDark
+                            )
                             ModernSettingsInput(
                                 label = stringResource(R.string.custom_google_key),
                                 value = localGoogleApiKey,
@@ -248,12 +264,17 @@ fun MapEngineSettingsScreen(
                         onClick = {
                             viewModel.setAmapApiKey(localAmapApiKey)
                             viewModel.setBaiduApiKey(localBaiduApiKey)
+                            viewModel.setBaiduCustomStyleId(localBaiduCustomStyleId)
+                            // Google Key 变更时才提示重启：AMap/百度 Key 在 setter 里即时重注册，
+                            // Places 仍只在进程启动期初始化（不弹无意义的"需重启"）
+                            if (localGoogleApiKey != uiState.googleApiKey) {
+                                Toast.makeText(
+                                    context,
+                                    googleKeyRestartHintText,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                             viewModel.setGoogleApiKey(localGoogleApiKey)
-                            Toast.makeText(
-                                context,
-                                restartRequiredHintText,
-                                Toast.LENGTH_SHORT
-                            ).show()
                         },
                         modifier = Modifier
                             .fillMaxWidth()

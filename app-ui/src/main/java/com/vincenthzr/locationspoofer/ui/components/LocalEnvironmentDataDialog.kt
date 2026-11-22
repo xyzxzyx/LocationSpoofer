@@ -24,6 +24,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.vincenthzr.locationspoofer.ui.R
 import com.vincenthzr.locationspoofer.data.db.CompleteLocation
 import com.vincenthzr.locationspoofer.data.model.SavedLocation
+import com.vincenthzr.locationspoofer.data.model.geometry
 import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -50,14 +51,20 @@ fun LocalEnvironmentDataDialog(
     var searchQuery by remember { mutableStateOf("") }
     val timeFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
 
-    // 优先按 sourceLocationId 判断是否已收藏（编辑坐标后依然认得出）；
-    // 没有来源 id 的老收藏才退回按坐标匹配。
-    val favoritedLocationIds = remember(savedLocations) {
-        savedLocations.mapNotNullTo(HashSet()) { it.sourceLocationId }
-    }
-    val favoritedCoordsFallback = remember(savedLocations) {
-        savedLocations.filter { it.sourceLocationId == null }
-            .mapTo(HashSet()) { it.lat to it.lng }
+    // "已收藏"判定与收藏删除匹配完全同口径（B15-X2，见 MainViewModelRoute.isLocationFavorited）：
+    // sourceLocationId 优先，无来源 id 的老收藏按 name+lat+lng 回退——角标亮的那条就是
+    // 点击会删除的那条，不再出现"角标已收藏、点击却新增重复收藏"的矛盾
+    val isFavoriteOf = remember(savedLocations) {
+        { item: CompleteLocation ->
+            com.vincenthzr.locationspoofer.viewmodel.isLocationFavorited(
+                item.location.id,
+                item.location.placeName,
+                item.location.remark,
+                item.location.lat,
+                item.location.lng,
+                savedLocations
+            )
+        }
     }
 
     val filteredList = remember(dataList, searchQuery) {
@@ -75,9 +82,32 @@ fun LocalEnvironmentDataDialog(
         }
     }
 
+    // 路线搜索维度与采集点(:68-74)保持一致：除路线名/备注外，任一采样点的
+    // 备注/地名/经纬度，以及路线折线 geometry() 各顶点的经纬度命中查询即匹配，
+    // 这样「按坐标搜索时覆盖该点的路线也会出现」，与搜索框提示文案(search_remark_coord_hint)语义一致。
     val filteredRoutes = remember(collectionRoutes, searchQuery) {
         val query = searchQuery.trim()
-        collectionRoutes.filter { query.isBlank() || it.route.name.contains(query, true) || it.route.remark.contains(query, true) }
+        if (query.isBlank()) {
+            collectionRoutes
+        } else {
+            val lowerQuery = query.lowercase()
+            collectionRoutes.filter { route ->
+                route.route.name.lowercase().contains(lowerQuery) ||
+                        route.route.remark.lowercase().contains(lowerQuery) ||
+                        route.samples.any { sample ->
+                            sample.location.remark.lowercase().contains(lowerQuery) ||
+                                    sample.location.placeName.lowercase().contains(lowerQuery) ||
+                                    sample.location.lat.toString().contains(lowerQuery) ||
+                                    sample.location.lng.toString().contains(lowerQuery) ||
+                                    "${sample.location.lat},${sample.location.lng}".contains(lowerQuery)
+                        } ||
+                        route.route.geometry().any { point ->
+                            point.lat.toString().contains(lowerQuery) ||
+                                    point.lng.toString().contains(lowerQuery) ||
+                                    "${point.lat},${point.lng}".contains(lowerQuery)
+                        }
+            }
+        }
     }
 
     Dialog(
@@ -292,8 +322,7 @@ fun LocalEnvironmentDataDialog(
                             LocalDataItem(
                                 item = item,
                                 timeStr = timeFormat.format(Date(item.location.timestamp)),
-                                isFavorited = favoritedLocationIds.contains(item.location.id) ||
-                                    favoritedCoordsFallback.contains(item.location.lat to item.location.lng),
+                                isFavorited = isFavoriteOf(item),
                                 onClick = {
                                     onSelectPoint(item)
                                     onDismiss()

@@ -1,5 +1,6 @@
 package com.vincenthzr.locationspoofer.viewmodel
 
+import android.widget.Toast
 import com.vincenthzr.locationspoofer.data.motion.MotionController
 import java.util.Locale
 import androidx.lifecycle.viewModelScope
@@ -29,9 +30,15 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 // MainViewModel 的路线规划、收藏位置/路线与自动巡航相关扩展函数
 
-/** 地图中心确认添加路点 */
+/** 手动选点路线的硬上限（超过后丢弃并提示）：超限路线会把 desired_config 的 route_points 撑大 */
+private const val MAX_ROUTE_POINTS = 500
 
 internal fun MainViewModel.addRoutePoint(lat: Double, lng: Double) {
+    val current = _uiState.value.routePoints
+    if (current.size >= MAX_ROUTE_POINTS) {
+        Toast.makeText(context, R.string.route_point_limit_reached, Toast.LENGTH_SHORT).show()
+        return
+    }
     _uiState.update { it.copy(routePoints = it.routePoints + RoutePoint(lat, lng)) }
 }
 
@@ -69,20 +76,61 @@ internal fun MainViewModel.setRouteRunMode(mode: RouteRunMode) {
     _uiState.update { it.copy(routeRunMode = mode) }
 }
 
-internal fun MainViewModel.saveRoute(name: String, points: List<RoutePoint>) {
-    viewModelScope.launch(Dispatchers.IO) {
-        locationRepository.insertSavedRoute(name, points)
-    }
+/** 保存路线的结果：Success 落库成功；DuplicateName 与库内已有同名路线；Failed 写库异常 */
+internal sealed interface SaveRouteResult {
+    data object Failed : SaveRouteResult
+    data object DuplicateName : SaveRouteResult
+    data object Success : SaveRouteResult
 }
+
+// 串行化"重名复查 + 插入"：两处同开弹窗等并发保存不再互相穿插，
+// 复查到插入之间没有留给第二条同名路线落库的窗口
+private val saveRouteMutex = kotlinx.coroutines.sync.Mutex()
+
+/**
+ * 可等待的保存路线：返回结果而非 fire-and-forget，调用方（SaveRouteDialog.confirmSave）
+ * 拿到结果后才决定成功提示/关弹窗、重名提示换名或失败提示重试。
+ * - 插入前在保存协程内用 DB 最新快照做最终重名复查，兜住 UI 列表快照的 TOCTOU
+ *   与导入合并产生的存量同名行（saved_routes 对 name 无唯一约束，REPLACE 只按主键去重）；
+ * - Room 异常就地捕获为 Failed，不再沿协程默认处理器击穿进程。
+ */
+internal suspend fun MainViewModel.saveRoute(name: String, points: List<RoutePoint>): SaveRouteResult =
+    saveRouteMutex.withLock {
+        withContext(Dispatchers.IO) {
+            try {
+                if (locationRepository.getAllSavedRoutesList().any { it.name == name }) {
+                    return@withContext SaveRouteResult.DuplicateName
+                }
+                locationRepository.insertSavedRoute(name, points)
+                SaveRouteResult.Success
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.printStackTrace()
+                SaveRouteResult.Failed
+            }
+        }
+    }
 
 internal fun MainViewModel.deleteSavedRoute(route: com.vincenthzr.locationspoofer.data.model.SavedRoute) {
     viewModelScope.launch(Dispatchers.IO) {
-        // 我们通过寻找匹配名称的实体进行删除
-        // （有点取巧，但目前有效，或者我们可以在 DAO 中添加按名称删除的功能）
+        // 按实体主键删除：SavedRoute 透传 SavedRouteEntity.id（映射见 MainViewModelSettings），
+        // 同名路线只删目标条目；id 未携带（旧数据映射缺 id）时才退回按名称匹配
         val routes = locationRepository.getSavedRoutes().first()
-        val entity = routes.find { it.name == route.name }
+        val entity = routes.firstOrNull { route.id > 0L && it.id == route.id }
+            ?: routes.firstOrNull { it.name == route.name }
         if (entity != null) {
             locationRepository.deleteSavedRoute(entity)
+        } else {
+            // id 与 name 都查不到（多半已被别处删除/列表数据过期）：提示而非静默无效
+            android.widget.Toast.makeText(
+                context,
+                context.getString(
+                    com.vincenthzr.locationspoofer.ui.R.string.route_delete_not_found,
+                    route.name
+                ),
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
         }
     }
 }
@@ -138,8 +186,7 @@ internal fun MainViewModel.confirmMapPoint(lat: Double, lng: Double, isDragging:
     evaluateMockCapabilities()
     val state = _uiState.value
     if (state.isSpoofingActive) {
-        settingsRepository.lastSpoofedLat = lat.toString()
-        settingsRepository.lastSpoofedLng = lng.toString()
+        settingsRepository.setLastSpoofedPosition(lat, lng)
         viewModelScope.launch {
             if (state.mockWifi && !hasLocalWifiWithin50m(lat, lng) && !isDragging) {
                 fetchWifiFromWigleSync(lat, lng)
@@ -162,7 +209,9 @@ internal fun MainViewModel.confirmMapPoint(lat: Double, lng: Double, isDragging:
                 cellJson = updatedState.collectedCellJson,
                 bluetoothJson = updatedState.collectedBluetoothJson,
                 mockWifi = updatedState.mockWifi && updatedState.canMockWifi,
-                mockCell = updatedState.mockCell,
+                // 与定点启动路径同一门控：无本地基站数据时不把 mock_cell 下发，
+                // 空 cell_json + mock_cell=true 会让假基站顶掉真实身份
+                mockCell = updatedState.mockCell && updatedState.canMockCell,
                 mockBluetooth = updatedState.mockBluetooth && updatedState.canMockBluetooth,
                 enableJitter = updatedState.enableJitter
             )
@@ -206,6 +255,10 @@ internal fun MainViewModel.setIsAutoCadence(auto: Boolean) {
 
 internal fun MainViewModel.startRoutePlanning() {
     val state = _uiState.value
+    // 路线拉取进行中防重入：再次触发会 fetchRouteJob?.cancel() 掉在途拉取并立即重新进入
+    // 拉取/直跑分支，造成重复网络请求与状态半初始化。UI 侧有 isFetchingRoute 全屏遮罩拦截，
+    // 这里作 VM 层兜底（fetchRealRouteAndStart 内的 stage 复查只防"停止后迟到回调"，防不了本入口）
+    if (state.isFetchingRoute) return
     if (state.isContinuousScanning || state.isStoppingCollection) {
         android.widget.Toast.makeText(
             context,
@@ -231,7 +284,9 @@ internal fun MainViewModel.startRoutePlanning() {
         startSimulationWithPoints(state.routePoints, state)
     } else if (routeProvider != null) {
         _uiState.update { it.copy(isFetchingRoute = true) }
-        fetchRealRouteAndStart(state.routePoints, state, routeProvider)
+        // 存为成员：stopRoutePlanning/stopSpoofing 取消进行中的拉取，回调不再写状态/启动模拟
+        fetchRouteJob?.cancel()
+        fetchRouteJob = fetchRealRouteAndStart(state.routePoints, state, routeProvider)
     } else {
         startSimulationWithPoints(state.routePoints, state)
     }
@@ -474,83 +529,120 @@ private fun MainViewModel.fetchRealRouteAndStart(
     points: List<RoutePoint>,
     state: AppState,
     provider: RouteProvider
-) {
-    viewModelScope.launch(Dispatchers.IO) {
-        try {
-            val amapRouteSearch = if (provider == RouteProvider.AMAP) {
-                com.amap.api.services.core.ServiceSettings.updatePrivacyShow(context, true, true)
-                com.amap.api.services.core.ServiceSettings.updatePrivacyAgree(context, true)
-                com.amap.api.services.route.RouteSearchV2(context)
-            } else null
-            val allRealPoints = mutableListOf<RoutePoint>()
-            var hasError = false
+): kotlinx.coroutines.Job = viewModelScope.launch(Dispatchers.IO) {
+    try {
+        // 拉取期间点了停止/重新选点：不继续请求也不启动
+        if (_uiState.value.routePlanStage == RoutePlanStage.RUNNING ||
+            _uiState.value.routePlanStage == RoutePlanStage.IDLE
+        ) {
+            _uiState.update { it.copy(isFetchingRoute = false) }
+            return@launch
+        }
+        val amapRouteSearch = if (provider == RouteProvider.AMAP) {
+            com.amap.api.services.core.ServiceSettings.updatePrivacyShow(context, true, true)
+            com.amap.api.services.core.ServiceSettings.updatePrivacyAgree(context, true)
+            com.amap.api.services.route.RouteSearchV2(context)
+        } else null
+        val allRealPoints = mutableListOf<RoutePoint>()
+        var hasError = false
 
-            for (i in 0 until points.size - 1) {
-                // 相邻两个选点之间分段规划
-                val segment = when (provider) {
-                    RouteProvider.AMAP -> fetchAmapSegment(amapRouteSearch!!, points[i], points[i + 1], state.routeTravelMode)
-                    RouteProvider.BAIDU -> fetchBaiduSegment(points[i], points[i + 1], state.routeTravelMode)
-                    RouteProvider.GOOGLE -> fetchGoogleSegment(
-                        settingsRepository.getGoogleApiKey(),
-                        context.packageName,
-                        state.appSha1.replace(":", ""),
-                        points[i], points[i + 1], state.routeTravelMode
-                    )
-                }
-                if (segment == null || segment.points.isEmpty()) {
-                    hasError = true
-                    break
-                }
-                val segmentPoints = segment.points.toMutableList()
-                // 在随机几个导航步骤的末尾停 15 秒，模拟红绿灯
-                if (segment.trafficLights > 0 && segment.stepEndIndices.isNotEmpty()) {
-                    segment.stepEndIndices.shuffled().take(segment.trafficLights).forEach { idx ->
-                        segmentPoints[idx] = segmentPoints[idx].copy(waitSec = 15.0)
-                    }
-                }
-                allRealPoints.addAll(segmentPoints)
+        for (i in 0 until points.size - 1) {
+            // 停止/取消后不再继续分段请求：Job 已取消时 currentCoroutineContext().active 标记可发现
+            val ctx = kotlinx.coroutines.currentCoroutineContext()
+            if (ctx[kotlinx.coroutines.Job]?.isActive != true) {
+                throw kotlinx.coroutines.CancellationException("route fetch cancelled")
             }
-
-            if (!hasError && allRealPoints.isNotEmpty()) {
-                withContext(Dispatchers.Main) {
-                    _uiState.update { it.copy(isFetchingRoute = false) }
-                    startSimulationWithPoints(allRealPoints, state)
-                }
-            } else {
-                withContext(Dispatchers.Main) {
-                    _uiState.update { it.copy(isFetchingRoute = false) }
-                    android.widget.Toast.makeText(
-                        context,
-                        context.getString(R.string.route_plan_failed_fallback_straight),
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                    startSimulationWithPoints(points, state)
+            // 相邻两个选点之间分段规划
+            val segment = when (provider) {
+                RouteProvider.AMAP -> fetchAmapSegment(amapRouteSearch!!, points[i], points[i + 1], state.routeTravelMode)
+                RouteProvider.BAIDU -> fetchBaiduSegment(points[i], points[i + 1], state.routeTravelMode)
+                RouteProvider.GOOGLE -> fetchGoogleSegment(
+                    settingsRepository.getGoogleApiKey(),
+                    context.packageName,
+                    state.appSha1.replace(":", ""),
+                    points[i], points[i + 1], state.routeTravelMode
+                )
+            }
+            if (segment == null || segment.points.isEmpty()) {
+                hasError = true
+                break
+            }
+            val segmentPoints = segment.points.toMutableList()
+            // 在随机几个导航步骤的末尾停 15 秒，模拟红绿灯
+            if (segment.trafficLights > 0 && segment.stepEndIndices.isNotEmpty()) {
+                segment.stepEndIndices.shuffled().take(segment.trafficLights).forEach { idx ->
+                    segmentPoints[idx] = segmentPoints[idx].copy(waitSec = 15.0)
                 }
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+            allRealPoints.addAll(segmentPoints)
+        }
+
+        // 响应回来时用户可能已经停止：stage 不再是 READY/SELECTING 就丢弃本次结果
+        val stage = _uiState.value.routePlanStage
+        if (stage != RoutePlanStage.READY && stage != RoutePlanStage.SELECTING) {
+            withContext(Dispatchers.Main) { _uiState.update { it.copy(isFetchingRoute = false) } }
+            return@launch
+        }
+        if (!hasError && allRealPoints.isNotEmpty()) {
             withContext(Dispatchers.Main) {
                 _uiState.update { it.copy(isFetchingRoute = false) }
-                var msg = context.getString(R.string.route_request_exception, e.message ?: "")
-                if (e is com.amap.api.services.core.AMapException) {
-                    val errCode = e.errorCode
-                    val errMsg = e.errorMessage ?: ""
-                    msg = context.getString(R.string.amap_api_exception_format, errCode, errMsg)
-                    if (errCode == 10003 || errCode == 10012 || errCode == 10013 || errCode == 1800 || errCode == 18000 ||
-                        errMsg.contains("额度") || errMsg.contains("limit", ignoreCase = true)
-                    ) {
-                        msg = context.getString(R.string.amap_quota_exhausted_fallback_format, errMsg)
-                    }
-                }
-                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG)
-                    .show()
+                startSimulationWithPoints(allRealPoints, state)
+            }
+        } else {
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(isFetchingRoute = false) }
+                android.widget.Toast.makeText(
+                    context,
+                    context.getString(R.string.route_plan_failed_fallback_straight),
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
                 startSimulationWithPoints(points, state)
             }
+        }
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        // 被停止方取消：清遮罩即可，不回退启动
+        withContext(Dispatchers.Main) { _uiState.update { it.copy(isFetchingRoute = false) } }
+        throw e
+    } catch (e: Exception) {
+        e.printStackTrace()
+        val stage = _uiState.value.routePlanStage
+        if (stage != RoutePlanStage.READY && stage != RoutePlanStage.SELECTING) {
+            withContext(Dispatchers.Main) { _uiState.update { it.copy(isFetchingRoute = false) } }
+            return@launch
+        }
+        withContext(Dispatchers.Main) {
+            _uiState.update { it.copy(isFetchingRoute = false) }
+            var msg = context.getString(R.string.route_request_exception, e.message ?: "")
+            if (e is com.amap.api.services.core.AMapException) {
+                val errCode = e.errorCode
+                val errMsg = e.errorMessage ?: ""
+                msg = context.getString(R.string.amap_api_exception_format, errCode, errMsg)
+                if (errCode == 10003 || errCode == 10012 || errCode == 10013 || errCode == 1800 || errCode == 18000 ||
+                    errMsg.contains("额度") || errMsg.contains("limit", ignoreCase = true)
+                ) {
+                    msg = context.getString(R.string.amap_quota_exhausted_fallback_format, errMsg)
+                }
+            }
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG)
+                .show()
+            startSimulationWithPoints(points, state)
+        }
+    } finally {
+        // 本任务结束时若成员仍指向自己则清空，避免悬挂引用
+        if (fetchRouteJob === kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]) {
+            fetchRouteJob = null
         }
     }
 }
 
 private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint>, state: AppState) {
+    if (pointsToRun.size < 2) return
+    // 用户取消守卫：入口只在等待配置（READY）/选点（SELECTING）阶段有效。
+    // 用户已停止（stage 已被置 IDLE）或已有会话在跑（RUNNING，含进程恢复的路线会话）时，
+    // 迟到的拉取回调/重复触发在这里直接忽略，防双会话、防覆盖运行中的会话；
+    // 停止路径里的定点 startSpoofing 不走这里，不受影响。
+    val stage = _uiState.value.routePlanStage
+    if (stage != RoutePlanStage.READY && stage != RoutePlanStage.SELECTING) return
     val startPoint = pointsToRun.first()
 
     _uiState.update {
@@ -574,10 +666,13 @@ private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint
     // 和定点模拟一样记下"正在模拟"：界面重建后（退出再打开、从通知打开）才知道要显示停止按钮，
     // 通知栏的停止和"交还真实位置"也靠它判断有没有新的模拟在跑
     settingsRepository.isSpoofingActive = true
-    settingsRepository.lastSpoofedLat = startPoint.lat.toString()
-    settingsRepository.lastSpoofedLng = startPoint.lng.toString()
+    settingsRepository.setLastSpoofedPosition(startPoint.lat, startPoint.lng)
 
-    viewModelScope.launch {
+    // 存为成员（B18-X2，与 fetchRouteJob/startSpoofingJob 同模式）：stopRoutePlanning/stopSpoofing
+    // 停止时 cancel，且恢复后复查 stage——否则停止方先拿到 sessionMutex 时 startSpoofing 静默返回，
+    // 尾部仍会重新登记路线会话、弹悬浮摇杆、把 UI isSpoofingActive 重新置 true
+    routeStartJob?.cancel()
+    routeStartJob = viewModelScope.launch {
         // 配置必须来自路线起点，避免将此前地图位置的环境数据带入模拟。
         val records = environmentRecordsAt(startPoint.lat, startPoint.lng)
         val (wifi, cell, bluetooth) = locationToJson(records, startPoint.lat, startPoint.lng)
@@ -629,6 +724,10 @@ private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint
             stepCadenceSpm = _uiState.value.stepCadenceSpm,
             isAutoCadence = _uiState.value.isAutoCadence
         )
+        // startSpoofing 可能被停止方抢先（sessionMutex 内 isSpoofingActive 复查后静默返回，
+        // 或本协程已被 stopRoutePlanning/stopSpoofing cancel）：复查不满足即放弃收尾，
+        // 不再登记路线会话、不弹摇杆、不回写 isSpoofingActive（B18-X2）
+        if (_uiState.value.routePlanStage != RoutePlanStage.RUNNING) return@launch
         val preset = MotionController.SpeedPreset(_uiState.value.routeSimMode.name, joystickMaxSpeedMs().toDouble())
         // 手动模式同样加载路线，只是以暂停状态开始、由悬浮摇杆控制，点"开始"后沿路线前进
         motionController.onRouteStarted(pointsToRun, preset, _uiState.value.stopAtDestination, now, startPaused = !isLoop)
@@ -645,8 +744,20 @@ private fun MainViewModel.startSimulationWithPoints(pointsToRun: List<RoutePoint
 /**
  * 停止路线模拟。[stayAtStopPoint] 为 true 时不回到真实位置，改为在路线停下的地方接着定点模拟
  * （路线设置里的"停止后留在原地"）；之后在定位页再点停止才彻底结束。
+ * [onStopped] 在停止完全落地后回调（主线程；彻底停止路径 = stopSpoofing 与 realLocationHandoff
+ * 收尾完成之后），供"运行中载入收藏路线"这类要在停止后接管界面状态的调用方使用——
+ * UI 的 IDLE+清空复位在这里同步执行（B18-X2），stopSpoofing 与交还真实位置仍在协程里异步进行，
+ * 会覆盖运行配置的写入方仍要等 [onStopped] 再动手。默认 null，原有行为不变。
  */
-internal fun MainViewModel.stopRoutePlanning(stayAtStopPoint: Boolean = _uiState.value.stayAtRouteStopPoint) {
+internal fun MainViewModel.stopRoutePlanning(
+    stayAtStopPoint: Boolean = _uiState.value.stayAtRouteStopPoint,
+    onStopped: (() -> Unit)? = null
+) {
+    // 先取消进行中的路线拉取与启动协程：回调/收尾不再写状态、登记路线会话、弹摇杆（B18-X2）
+    fetchRouteJob?.cancel()
+    fetchRouteJob = null
+    routeStartJob?.cancel()
+    routeStartJob = null
     val motion = motionController.state.value
     // 路线还没真正跑起来（启动中就点了停止）时没有"停下的地方"，按普通停止处理
     if (stayAtStopPoint && motion.active) {
@@ -662,22 +773,28 @@ internal fun MainViewModel.stopRoutePlanning(stayAtStopPoint: Boolean = _uiState
             )
         }
         startSpoofing(restartApps = false, fetchOnline = false)
+        onStopped?.invoke()
         return
     }
     settingsRepository.isSpoofingActive = false
     motionController.onStopped()
     environmentUpdateJob?.cancel()
+    // UI 复位同步执行（B18-X2）：此前在 stopSpoofing 完成后才把 stage 置回 IDLE，
+    // 停止点击到复位之间存在主线程派发窗口，期间 :625 的启动守卫拦不住迟到的启动收尾。
+    // 与 stayAtStopPoint 分支的同步复位同口径；stopSpoofing 与 realLocationHandoff 留在协程里
+    _uiState.update {
+        it.copy(
+            isSpoofingActive = false,
+            routePlanStage = RoutePlanStage.IDLE,
+            routePoints = emptyList(),
+            routeRunMode = RouteRunMode.LOOP
+        )
+    }
     viewModelScope.launch {
         locationRepository.stopSpoofing(context)
-        _uiState.update {
-            it.copy(
-                isSpoofingActive = false,
-                routePlanStage = RoutePlanStage.IDLE,
-                routePoints = emptyList(),
-                routeRunMode = RouteRunMode.LOOP
-            )
-        }
         realLocationHandoff.start()
+        // 停止已完全落地：此后调用方写入的状态（如载入路线的 READY）不会被这里的收尾覆盖
+        onStopped?.invoke()
     }
 }
 
@@ -700,17 +817,52 @@ internal fun MainViewModel.saveCurrentLocation(name: String) {
     _uiState.update { it.copy(savedLocations = settingsRepository.getSavedLocations()) }
 }
 
-/** 与卡片标题（LocalDataItem.primaryTitle）保持一致的取名优先级：地名优先，其次备注——
- *  否则收藏成功的 Toast 报的名字会和用户在列表上看到的标题对不上。 */
-
-private fun MainViewModel.resolveFavoriteName(record: com.vincenthzr.locationspoofer.data.db.CompleteLocation): String {
-    val lat = record.location.lat
-    val lng = record.location.lng
-    return when {
-        record.location.placeName.isNotBlank() -> record.location.placeName
-        record.location.remark.isNotBlank() -> record.location.remark
+/**
+ * 收藏取名口径：地名优先，其次备注，都没有时用坐标占位（与卡片标题 LocalDataItem.primaryTitle
+ * 同一优先级，否则收藏成功的 Toast 报的名字会和用户在列表上看到的标题对不上）。
+ * 独立顶层函数：收藏匹配（toggleCollectedLocationFavorite 的 name+lat+lng 回退）与
+ * "已收藏"角标判定（LocalEnvironmentDataDialog / ManageDataScreen）必须共用同一口径。
+ */
+internal fun resolveFavoriteName(placeName: String, remark: String, lat: Double, lng: Double): String =
+    when {
+        placeName.isNotBlank() -> placeName
+        remark.isNotBlank() -> remark
         else -> String.format(Locale.US, "(%.5f, %.5f)", lat, lng)
     }
+
+private fun MainViewModel.resolveFavoriteName(record: com.vincenthzr.locationspoofer.data.db.CompleteLocation): String =
+    resolveFavoriteName(record.location.placeName, record.location.remark, record.location.lat, record.location.lng)
+
+/**
+ * 单条收藏是否对应这条采集点（B15-X2）：与 SettingsManager.isSameSavedLocation 完全同口径——
+ * 有来源 id 按 sourceLocationId 关联；无来源 id 的老收藏按 name+lat+lng 三者同时相等回退。
+ * 收藏删除匹配与"已收藏"角标判定共用本判定，保证角标亮的那条就是点击会删的那条。
+ */
+internal fun matchesFavoriteLocation(
+    saved: com.vincenthzr.locationspoofer.data.model.SavedLocation,
+    locationId: Long,
+    placeName: String,
+    remark: String,
+    lat: Double,
+    lng: Double
+): Boolean =
+    saved.sourceLocationId == locationId ||
+        (saved.sourceLocationId == null &&
+            saved.name == resolveFavoriteName(placeName, remark, lat, lng) &&
+            saved.lat == lat && saved.lng == lng)
+
+/**
+ * "这条采集点是否已收藏"的判定：任一收藏命中 [matchesFavoriteLocation] 即已收藏。
+ */
+internal fun isLocationFavorited(
+    locationId: Long,
+    placeName: String,
+    remark: String,
+    lat: Double,
+    lng: Double,
+    savedLocations: List<com.vincenthzr.locationspoofer.data.model.SavedLocation>
+): Boolean = savedLocations.any {
+    matchesFavoriteLocation(it, locationId, placeName, remark, lat, lng)
 }
 
 /** 串行化收藏切换：避免短时间内两次点击的"判断是否已收藏"互相在对方写入落盘前读取，
@@ -736,14 +888,13 @@ internal fun MainViewModel.toggleCollectedLocationFavorite(
 
             val lat = record.location.lat
             val lng = record.location.lng
-            // 优先按来源 id 关联：这样即便之后编辑了这条采集点的坐标，依然认得出
-            // "这是同一条"，不会静默失联。只有老版本写入、没有 sourceLocationId 的
-            // 收藏才退回按坐标匹配。删除时会精确匹配 sourceLocationId 或
-            // name+lat+lng（见 SettingsManager.isSameSavedLocation），不会波及
-            // 同坐标下其他名字/其他来源的收藏。
+            // 删除匹配（B15-X2）：与"已收藏"角标判定（isLocationFavorited）、
+            // SettingsManager.isSameSavedLocation 完全同口径——sourceLocationId 优先，
+            // 无来源 id 的老收藏按 name+lat+lng 三者同时相等回退。不再保留坐标-only 子句
+            // （此前收藏同坐标不同名的采集点会静默删掉用户手动收藏及其 wifi/cell/蓝牙快照），
+            // 也不再有 name-only 子句（同名不同坐标的手动收藏会被误删）。
             val existing = settingsRepository.getSavedLocations().firstOrNull {
-                it.sourceLocationId == locationId ||
-                    (it.sourceLocationId == null && it.lat == lat && it.lng == lng)
+                matchesFavoriteLocation(it, locationId, record.location.placeName, record.location.remark, lat, lng)
             }
 
             if (existing != null) {
@@ -796,12 +947,19 @@ internal fun MainViewModel.parseWifiCount(wifiJson: String?): Int {
 
 internal fun MainViewModel.loadSavedLocation(loc: SavedLocation) {
     val wifiCount = parseWifiCount(loc.wifiJson)
+    // 收藏点自带完整环境快照，蓝牙指纹同样回填：此前只回填 wifi/cell，
+    // 选了带蓝牙采集数据的收藏后蓝牙环境仍是上一个点位的残留
+    val hasBluetooth = runCatching { org.json.JSONArray(loc.bluetoothJson).length() > 0 }.getOrDefault(false)
     _uiState.update {
         it.copy(
             latitudeInput = String.format(java.util.Locale.US, "%.6f", loc.lat),
             longitudeInput = String.format(java.util.Locale.US, "%.6f", loc.lng),
             collectedWifiJson = loc.wifiJson,
             collectedCellJson = loc.cellJson,
+            collectedBluetoothJson = loc.bluetoothJson,
+            // 按需重估：canMockBluetooth 跟随回填的蓝牙快照（引擎侧发送前还会按 DB 重估覆盖，
+            // 这里只负责界面状态一致，避免开关开着但环境为空下发）
+            canMockBluetooth = hasBluetooth,
             wifiApCount = wifiCount,
             wifiLoadStatus = if (wifiCount > 0) com.vincenthzr.locationspoofer.data.model.WifiLoadStatus.DONE else com.vincenthzr.locationspoofer.data.model.WifiLoadStatus.IDLE
         )
@@ -816,10 +974,18 @@ internal fun MainViewModel.removeSavedLocation(location: SavedLocation) {
 internal fun MainViewModel.addSavedRoute(name: String) {
     val points = _uiState.value.routePoints
     if (points.size >= 2) {
+        // 保存前校验重名：同名自动加后缀 (2)、(3)…，不再静默并列两条同名路线
+        val existing = settingsRepository.getSavedRoutes()
+        var finalName = name
+        var suffix = 2
+        while (existing.any { it.name == finalName }) {
+            finalName = "$name ($suffix)"
+            suffix++
+        }
         settingsRepository.addSavedRoute(
             com.vincenthzr.locationspoofer.data.model.SavedRoute(
-                name,
-                points
+                name = finalName,
+                points = points
             )
         )
         _uiState.update { it.copy(savedRoutes = settingsRepository.getSavedRoutes()) }
@@ -827,17 +993,52 @@ internal fun MainViewModel.addSavedRoute(name: String) {
 }
 
 internal fun MainViewModel.removeSavedRoute(route: com.vincenthzr.locationspoofer.data.model.SavedRoute) {
+    // 按唯一键删除：同名路线只删目标条目，不按 name 全删
     settingsRepository.removeSavedRoute(route)
     _uiState.update { it.copy(savedRoutes = settingsRepository.getSavedRoutes()) }
 }
 
-internal fun MainViewModel.loadSavedRoute(route: com.vincenthzr.locationspoofer.data.model.SavedRoute) {
+/**
+ * 载入收藏路线。返回是否真正载入：少于 2 个点的路线拒绝载入并提示，返回 false；
+ * 载入成功返回 true。挂起函数——路线/定点模拟运行中要先彻底停止（stopSpoofing 是挂起链路，
+ * 停止的收尾写回在协程里异步进行），停止完全落地后才能写 READY，否则载入会被停止收尾覆盖。
+ */
+internal suspend fun MainViewModel.loadSavedRoute(route: com.vincenthzr.locationspoofer.data.model.SavedRoute): Boolean {
+    // 少于 2 个点的路线跑不起来，先拒绝：不动正在运行的会话，只提示
+    if (route.points.size < 2) {
+        android.widget.Toast.makeText(
+            context,
+            context.getString(com.vincenthzr.locationspoofer.ui.R.string.route_need_more_points, route.name),
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+        return false
+    }
+    // 超限路线抽稀到 MAX_ROUTE_POINTS 内再装载（历史库中的无界大路线不再原样撑爆 UI 与 desired_config）
+    val pointsToLoad = if (route.points.size > MAX_ROUTE_POINTS) {
+        val step = route.points.size.toDouble() / MAX_ROUTE_POINTS
+        List(MAX_ROUTE_POINTS) { idx -> route.points[(idx * step).toInt().coerceIn(0, route.points.size - 1)] }
+    } else route.points
+    // 阶段守卫：路线/定点模拟运行中先彻底停止再加载，防止载入的路线覆盖运行中的会话。
+    // 挂起等待停止的收尾写回（IDLE+清空）完成，之后下面写入的 READY+routePoints 才不会被覆盖
+    if (_uiState.value.routePlanStage == com.vincenthzr.locationspoofer.data.model.RoutePlanStage.RUNNING ||
+        _uiState.value.isSpoofingActive
+    ) {
+        suspendCancellableCoroutine { cont ->
+            stopRoutePlanning(stayAtStopPoint = false, onStopped = {
+                if (cont.isActive) cont.resume(Unit)
+            })
+        }
+    }
     _uiState.update {
         it.copy(
-            routePoints = route.points,
-            routePlanStage = com.vincenthzr.locationspoofer.data.model.RoutePlanStage.READY
+            routePoints = pointsToLoad,
+            routePlanStage = com.vincenthzr.locationspoofer.data.model.RoutePlanStage.READY,
+            // 与 restartSelectingPoints 同口径：进入新路线时清掉上次采集路线的选中态，
+            // 否则环境匹配仍按旧采集路线圈定，新载入路线沿途取不到正确环境数据
+            selectedCollectionRouteId = null
         )
     }
+    return true
 }
 
 // 搜索
@@ -855,9 +1056,16 @@ internal fun MainViewModel.observeMotionController() {
             if (st.mode == MotionController.Mode.ROUTE || st.mode == MotionController.Mode.MANUAL) {
                 updatePosition(st.lat, st.lng, st.bearing)
             }
-            val simMode = SimMode.entries.firstOrNull { it.name == st.preset.name }
-            if (simMode != null && simMode != _uiState.value.routeSimMode) {
-                _uiState.update { it.copy(routeSimMode = simMode) }
+            // 速度档位同步只认路线会话（ROUTE，或 MANUAL 且挂有路线——手动模式/暂停续走）：
+            // 定点模拟（STATIC）与定点+摇杆（MANUAL 且无路线）的档位是控制器默认值，
+            // 不回写界面，否则定点启动会把用户在路线页选的速度档悄悄拉回 WALKING
+            val isRouteSession = st.mode == MotionController.Mode.ROUTE ||
+                (st.mode == MotionController.Mode.MANUAL && st.hasRoute)
+            if (isRouteSession) {
+                val simMode = SimMode.entries.firstOrNull { it.name == st.preset.name }
+                if (simMode != null && simMode != _uiState.value.routeSimMode) {
+                    _uiState.update { it.copy(routeSimMode = simMode) }
+                }
             }
         }
     }

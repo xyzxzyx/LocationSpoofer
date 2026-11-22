@@ -29,7 +29,11 @@ import com.vincenthzr.locationspoofer.ui.theme.noRippleClickable
 
 /**
  * 导入 / 导出共用的分类选择对话框。
- * 导出时 counts 是"当前设备上有多少"，导入时是"文件里有多少"；数量为 0 的分类禁用。
+ * 导出时 counts 是"当前设备上有多少"，导入时是"文件里有多少"；数量为 0 的分类禁用，
+ * 且对应 selection 字段按 counts 一并复位，保证显示与传给 onConfirm 的真实状态一致（B2-F3）。
+ * 导出模式额外要求至少一个 counts>0 的数据分类被勾选才能确认：settings 是恒存在的标量
+ * 配置（行上刻意不显示数量），不能作为"有可导出内容"的依据，否则空库上 hasAny 因 settings
+ * 恒真、确认按钮仍可点，能"导出成功"一个仅含 settings 的近空数据包（B2-F1）。
  */
 @Composable
 fun ImportExportSelectionDialog(
@@ -40,6 +44,13 @@ fun ImportExportSelectionDialog(
 ) {
     // 导入时默认恢复文件里的密钥（迁移设备时要的就是这个）；导出默认不带，见 ImportExportSelection
     var selection by remember { mutableStateOf(ImportExportSelection(apiKeys = !isExport)) }
+
+    // settings 是恒存在的标量（行上刻意 showCount=false），不算"有可导出内容"；
+    // 空库上各数据分类计数全为 0 时禁止导出，避免"导出成功"一个仅含 settings 的近空包（B2-F1）
+    val hasExportableContent = counts.locations > 0 || counts.savedLocations > 0 ||
+            counts.savedRoutes > 0 || counts.appCoordinateSystems > 0 || counts.apiKeys > 0
+    // 有可导出内容且至少勾了一项才允许确认
+    val confirmEnabled = selection.hasAny && (!isExport || hasExportableContent)
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -150,8 +161,8 @@ fun ImportExportSelectionDialog(
                         Text(stringResource(R.string.cancel), fontSize = 14.sp)
                     }
                     Button(
-                        onClick = { onConfirm(selection) },
-                        enabled = selection.hasAny,
+                        onClick = { onConfirm(clampSelectionToCounts(selection, counts)) },
+                        enabled = confirmEnabled,
                         modifier = Modifier.weight(1.2f),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
@@ -218,3 +229,20 @@ private fun SelectionRow(
         }
     }
 }
+
+/**
+ * 把 selection 里 count==0 的字段收敛为 false，使传给 onConfirm 的真实状态
+ * 与行上的 checked && enabled 显示一致：这些行在导入时本身禁用、行内无法纠偏
+ * （初始默认值可能与文件内容不符），统一在确认前按 counts 钳制（B2-F3）。
+ */
+private fun clampSelectionToCounts(
+    selection: ImportExportSelection,
+    counts: ImportExportCounts
+): ImportExportSelection = selection.copy(
+    locations = selection.locations && counts.locations > 0,
+    savedLocations = selection.savedLocations && counts.savedLocations > 0,
+    savedRoutes = selection.savedRoutes && counts.savedRoutes > 0,
+    appCoordinateSystems = selection.appCoordinateSystems && counts.appCoordinateSystems > 0,
+    settings = selection.settings && counts.settings > 0,
+    apiKeys = selection.apiKeys && counts.apiKeys > 0
+)

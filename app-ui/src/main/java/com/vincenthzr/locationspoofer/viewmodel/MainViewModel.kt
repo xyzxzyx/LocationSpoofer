@@ -9,7 +9,6 @@ import com.vincenthzr.locationspoofer.data.db.LocationRecord
 import com.vincenthzr.locationspoofer.data.model.AppState
 import com.vincenthzr.locationspoofer.data.model.AppMapType
 import com.vincenthzr.locationspoofer.data.model.MapEngine
-import com.vincenthzr.locationspoofer.utils.GaitTemplate
 import com.vincenthzr.locationspoofer.data.motion.MotionController
 import com.vincenthzr.locationspoofer.data.repository.LocationRepository
 import com.vincenthzr.locationspoofer.data.repository.SettingsRepository
@@ -49,13 +48,28 @@ class MainViewModel(
     internal var gaitRecordingJob: Job? = null
     internal var mockCapabilitiesJob: Job? = null
     internal var environmentUpdateJob: Job? = null
+    /** startSpoofing 的启动协程；stopSpoofing 先 cancel 再写停止配置，避免迟到的启动覆盖停止 */
+    internal var startSpoofingJob: Job? = null
+    /** 路线拉取协程；stopRoutePlanning/stopSpoofing 保存并 cancel，防止停止后回调继续写状态 */
+    internal var fetchRouteJob: Job? = null
+    /** 路线启动协程（B18-X2）：环境读取/startSpoofing/onRouteStarted 等收尾仍在异步执行，
+     *  停止时 cancel 掉，并在恢复后复查 stage，防止"停止后迟到启动"重新登记路线会话 */
+    internal var routeStartJob: Job? = null
 
     val collectionRoutes = environmentDao.observeCollectionRoutes().distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    // B23-F3：不再全库常驻 CompleteLocation 设备图（旧 observeAllCompleteLocations Eagerly 在大库下
+    // 每次失效全表重建四组 @Relation）。改为主键窗口装载（默认 500 条独立点位，含设备图），
+    // 失效重装成本被窗口限定；设备图按需消费方走 environmentDao.getCompleteLocationById。
     val environmentLocations: StateFlow<List<CompleteLocation>> = environmentDao
-        .observeAllCompleteLocations()
+        .observeStandaloneCompleteLocationsWindow()
         .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** 独立点位主记录行 Flow（B23-F3）：只需坐标的消费方（地图覆盖层等）用它，失效只重跑一条轻量 SELECT * */
+    val environmentRecords: StateFlow<List<LocationRecord>> = environmentDao
+        .observeStandaloneLocationRecords()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     internal val _uiState = MutableStateFlow(
@@ -73,15 +87,10 @@ class MainViewModel(
             // Key 一开始就读进来："自动"模式要靠它决定第一帧显示哪家地图，不能等异步初始化
             amapApiKey = settingsRepository.getAmapApiKey(),
             baiduApiKey = settingsRepository.getBaiduApiKey(),
+            baiduCustomStyleId = settingsRepository.getBaiduCustomStyleId(),
             googleApiKey = settingsRepository.getGoogleApiKey(),
-            debugDumpSystemServices = settingsRepository.debugDumpSystemServices,
-            realismLevel = settingsRepository.realismLevel,
-            speedFluctuationPct = settingsRepository.speedFluctuationPct,
-            gaitTemplateCadence = GaitTemplate.decode(settingsRepository.gaitTemplate)?.cadenceSpm,
-            gaitTemplateStrides = GaitTemplate.decode(settingsRepository.gaitTemplate)?.strideCount ?: 0,
             useGaitTemplate = settingsRepository.useGaitTemplate,
             keepLastMapPosition = settingsRepository.keepLastMapPosition,
-            forceMockMode = settingsRepository.forceMockMode,
             // 主题也要一开始就读进来，否则第一帧的深浅色和缩放都是错的
             themeMode = settingsRepository.themeMode,
             floatingBottomBar = settingsRepository.floatingBottomBar,
@@ -91,24 +100,16 @@ class MainViewModel(
             pageScale = settingsRepository.pageScale,
             predictiveBack = settingsRepository.predictiveBack,
             hideFromRecents = settingsRepository.hideFromRecents,
-            stayAtRouteStopPoint = settingsRepository.stayAtRouteStopPoint,
-            savedLocations = settingsRepository.getSavedLocations(),
-            savedRoutes = emptyList(), // 将由 Room Flow 填充
             currentLanguage = settingsRepository.getLanguage(),
-            isLanguageSet = settingsRepository.isLanguageSet(),
-            appCoordinateSystems = settingsRepository.getAppCoordinateSystems(),
-            systemHookPackages = settingsRepository.getSystemHookPackages(),
-            isSystemHookGlobalMode = settingsRepository.isSystemHookGlobalMode,
-            mockWifi = settingsRepository.mockWifi,
-            mockCell = settingsRepository.mockCell,
-            mockBluetooth = settingsRepository.mockBluetooth,
-            enableJitter = settingsRepository.enableJitter,
-            restartAppsOnSpoof = settingsRepository.restartAppsOnSpoof,
-            altitudeInput = settingsRepository.altitude,
-            altitudeVariationM = settingsRepository.altitudeVariationM,
-            satelliteCountInput = settingsRepository.satelliteCount,
-            wigleToken = settingsRepository.getWigleApiToken(),
-            opencellidToken = settingsRepository.getOpencellidApiToken()
+            isLanguageSet = settingsRepository.isLanguageSet()
+            // 其余设置项不在构造期同步读取：本 ViewModel 由 Koin 在 MainActivity.onCreate
+            // 主线程实例化，而 getSavedLocations() 要整表解析 saved_locations 的 JSONArray
+            // （每条收藏还携带 wifi/cell/bluetooth 三个长 JSON 串，解析量随收藏数线性增长），
+            // appCoordinateSystems/systemHookPackages 同为 JSON 解析——收藏多或存储慢时直接
+            // 拖慢首帧。这些项（收藏/坐标系映射/Hook 包名/模拟开关/海拔卫星数/token/真实度/
+            // 步态模板等）改由 initialize() 里 Dispatchers.IO 上的 hydrateDeferredSettings()
+            // 异步回填，这里只保留 AppState 的安全默认值（savedLocations=emptyList()，
+            // 与 savedRoutes 现状一致）
         )
     )
     val uiState: StateFlow<AppState> = _uiState.asStateFlow()

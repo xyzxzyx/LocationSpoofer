@@ -220,51 +220,62 @@ fun AndroidFloatingBottomBar(
 
     val holder = remember { DampedDragAnimationHolder() }
 
+    // tabsCount<=0 属非法输入（当前唯一调用方传 4，运行期不可达），入口守卫：
+    // 不创建 DampedDragAnimation、不绘制指示器；tabWidthPx 保持 0f，
+    // 让既有 canDrag 的 tabWidthPx==0f 守卫与下方 tabWidthPx>0f 指示器分支自然失效。
     val dampedDragAnimation = remember(animationScope, tabsCount, density, isLtr) {
-        var currentDragTarget = 0f
-        DampedDragAnimation(
-            animationScope = animationScope,
-            initialValue = selectedIndex().toFloat(),
-            valueRange = 0f..(tabsCount - 1).toFloat(),
-            visibilityThreshold = 0.001f,
-            initialScale = 1f,
-            pressedScale = 78f / 56f,
-            canDrag = { offset ->
-                val anim = holder.instance ?: return@DampedDragAnimation true
-                if (tabWidthPx == 0f) return@DampedDragAnimation false
+        if (tabsCount <= 0) {
+            null
+        } else {
+            var currentDragTarget = 0f
+            DampedDragAnimation(
+                animationScope = animationScope,
+                initialValue = selectedIndex().toFloat(),
+                // 上界收敛为 maxOf(0, tabsCount - 1)：避免 tabsCount<=0 时产生空区间 0f..-1f，
+                // 否则 DampedDragAnimation 内部 stdlib coerceIn(valueRange) 对空区间必抛 IllegalArgumentException
+                valueRange = 0f..maxOf(0, tabsCount - 1).toFloat(),
+                visibilityThreshold = 0.001f,
+                initialScale = 1f,
+                pressedScale = 78f / 56f,
+                canDrag = { offset ->
+                    val anim = holder.instance ?: return@DampedDragAnimation true
+                    if (tabWidthPx == 0f) return@DampedDragAnimation false
 
-                val currentValue = anim.value
-                val indicatorX = currentValue * tabWidthPx
-                val padding = with(density) { 4.dp.toPx() }
-                val globalTouchX = if (isLtr) {
-                    padding + indicatorX + offset.x
-                } else {
-                    totalWidthPx - padding - tabWidthPx - indicatorX + offset.x
-                }
-                globalTouchX in 0f..totalWidthPx
-            },
-            onDragStarted = {
-                currentDragTarget = targetValue
-            },
-            onDragStopped = {
-                val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
-                currentIndex = targetIndex
-                animateToValue(targetIndex.toFloat())
-                animationScope.launch {
-                    offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
-                }
-            },
-            onDrag = { _, dragAmount ->
-                if (tabWidthPx > 0) {
-                    currentDragTarget += dragAmount.x / tabWidthPx * if (isLtr) 1f else -1f
-                    val newValue = currentDragTarget.fastCoerceIn(0f, (tabsCount - 1).toFloat())
-                    updateValue(newValue)
+                    val currentValue = anim.value
+                    val indicatorX = currentValue * tabWidthPx
+                    val padding = with(density) { 4.dp.toPx() }
+                    val globalTouchX = if (isLtr) {
+                        padding + indicatorX + offset.x
+                    } else {
+                        totalWidthPx - padding - tabWidthPx - indicatorX + offset.x
+                    }
+                    globalTouchX in 0f..totalWidthPx
+                },
+                onDragStarted = {
+                    currentDragTarget = targetValue
+                },
+                onDragStopped = {
+                    // 钳制上界同步用 maxOf(0, tabsCount - 1)，防止上界小于下界时
+                    // fastCoerceIn 静默返回 -1 再喂给 coerceIn 触发 IAE
+                    val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, maxOf(0, tabsCount - 1))
+                    currentIndex = targetIndex
+                    animateToValue(targetIndex.toFloat())
                     animationScope.launch {
-                        offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
+                        offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
+                    }
+                },
+                onDrag = { _, dragAmount ->
+                    if (tabWidthPx > 0) {
+                        currentDragTarget += dragAmount.x / tabWidthPx * if (isLtr) 1f else -1f
+                        val newValue = currentDragTarget.fastCoerceIn(0f, maxOf(0, tabsCount - 1).toFloat())
+                        updateValue(newValue)
+                        animationScope.launch {
+                            offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
+                        }
                     }
                 }
-            }
-        ).also { holder.instance = it }
+            ).also { holder.instance = it }
+        }
     }
 
     LaunchedEffect(externalSelectedIndex) {
@@ -274,12 +285,12 @@ fun AndroidFloatingBottomBar(
     }
     LaunchedEffect(dampedDragAnimation) {
         snapshotFlow { currentIndex }.drop(1).collectLatest { index ->
-            dampedDragAnimation.animateToValue(index.toFloat())
+            dampedDragAnimation?.animateToValue(index.toFloat())
             onSelected(index)
         }
     }
     LaunchedEffect(dampedDragAnimation) {
-        snapshotFlow { dampedDragAnimation.value }.collectLatest { value ->
+        snapshotFlow { dampedDragAnimation?.value ?: 0f }.collectLatest { value ->
             onDragProgress?.invoke(value)
         }
     }
@@ -288,9 +299,10 @@ fun AndroidFloatingBottomBar(
         InteractiveHighlight(
             animationScope = animationScope,
             position = { size, _ ->
+                val animValue = dampedDragAnimation?.value ?: 0f
                 Offset(
-                    if (isLtr) (dampedDragAnimation.value + 0.5f) * tabWidthPx + panelOffset
-                    else size.width - (dampedDragAnimation.value + 0.5f) * tabWidthPx + panelOffset,
+                    if (isLtr) (animValue + 0.5f) * tabWidthPx + panelOffset
+                    else size.width - (animValue + 0.5f) * tabWidthPx + panelOffset,
                     size.height / 2f
                 )
             }
@@ -316,8 +328,14 @@ fun AndroidFloatingBottomBar(
             Modifier
                 .onGloballyPositioned { coords ->
                     totalWidthPx = coords.size.width.toFloat()
-                    val contentWidthPx = totalWidthPx - with(density) { 8.dp.toPx() }
-                    tabWidthPx = (contentWidthPx / tabsCount).coerceAtLeast(0f)
+                    // tabsCount<=0 时跳过除法，tabWidthPx 置 0f：避免除零得 +Infinity
+                    // （coerceAtLeast 不消除 Infinity），否则会绕过 tabWidthPx==0f 的 canDrag 守卫
+                    // 并进入 tabWidthPx>0f 指示器分支产生 width(Dp.Infinite)
+                    tabWidthPx = if (tabsCount > 0) {
+                        ((totalWidthPx - with(density) { 8.dp.toPx() }) / tabsCount).coerceAtLeast(0f)
+                    } else {
+                        0f
+                    }
                 }
                 .graphicsLayer { translationX = panelOffset }
                 .shadow(
@@ -351,7 +369,7 @@ fun AndroidFloatingBottomBar(
                                 val s = lerp(
                                     1f,
                                     1f + 16.dp.toPx() / width,
-                                    dampedDragAnimation.pressProgress
+                                    dampedDragAnimation?.pressProgress ?: 0f
                                 )
                                 scaleX = s
                                 scaleY = s
@@ -372,7 +390,7 @@ fun AndroidFloatingBottomBar(
         if (hasBackdrop) {
             CompositionLocalProvider(
                 LocalFloatingBottomBarTabScale provides {
-                    lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
+                    lerp(1f, 1.2f, dampedDragAnimation?.pressProgress ?: 0f)
                 }
             ) {
                 Row(
@@ -411,17 +429,17 @@ fun AndroidFloatingBottomBar(
                     Modifier
                         .padding(horizontal = 4.dp)
                         .graphicsLayer {
-                            val progressOffset = dampedDragAnimation.value * tabWidthPx
+                            val progressOffset = (dampedDragAnimation?.value ?: 0f) * tabWidthPx
                             translationX =
                                 if (isLtr) progressOffset + panelOffset else -progressOffset + panelOffset
                         }
                         .then(interactiveHighlight.gestureModifier)
-                        .then(dampedDragAnimation.modifier)
+                        .then(dampedDragAnimation?.modifier ?: Modifier)
                         .drawBackdrop(
                             backdrop = combinedBackdrop,
                             shape = { pillShape },
                             effects = {
-                                val progress = dampedDragAnimation.pressProgress
+                                val progress = dampedDragAnimation?.pressProgress ?: 0f
                                 lens(
                                     refractionHeight = 10.dp.toPx() * progress,
                                     refractionAmount = 14.dp.toPx() * progress,
@@ -429,16 +447,16 @@ fun AndroidFloatingBottomBar(
                                     chromaticAberration = 0.5f,
                                 )
                             },
-                            highlight = { pillHighlight.copy(alpha = dampedDragAnimation.pressProgress) },
+                            highlight = { pillHighlight.copy(alpha = dampedDragAnimation?.pressProgress ?: 0f) },
                             layerBlock = {
-                                scaleX = dampedDragAnimation.scaleX
-                                scaleY = dampedDragAnimation.scaleY
-                                val velocity = dampedDragAnimation.velocity / 10f
+                                scaleX = dampedDragAnimation?.scaleX ?: 1f
+                                scaleY = dampedDragAnimation?.scaleY ?: 1f
+                                val velocity = (dampedDragAnimation?.velocity ?: 0f) / 10f
                                 scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
                                 scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
                             },
                             onDrawSurface = {
-                                val progress = dampedDragAnimation.pressProgress
+                                val progress = dampedDragAnimation?.pressProgress ?: 0f
                                 drawRect(
                                     color = if (!isInDark) Color.Black.copy(alpha = 0.08f) else Color.White.copy(
                                         alpha = 0.12f
@@ -450,9 +468,9 @@ fun AndroidFloatingBottomBar(
                         )
                         .innerShadow(shape = pillShape) {
                             InnerShadow(
-                                radius = 8.dp * dampedDragAnimation.pressProgress,
+                                radius = 8.dp * (dampedDragAnimation?.pressProgress ?: 0f),
                                 color = Color.Black.copy(alpha = 0.15f),
-                                alpha = dampedDragAnimation.pressProgress,
+                                alpha = dampedDragAnimation?.pressProgress ?: 0f,
                             )
                         }
                         .height(56.dp)
@@ -463,11 +481,11 @@ fun AndroidFloatingBottomBar(
                     Modifier
                         .padding(horizontal = 4.dp)
                         .graphicsLayer {
-                            val progressOffset = dampedDragAnimation.value * tabWidthPx
+                            val progressOffset = (dampedDragAnimation?.value ?: 0f) * tabWidthPx
                             translationX =
                                 if (isLtr) progressOffset + panelOffset else -progressOffset + panelOffset
                         }
-                        .then(dampedDragAnimation.modifier)
+                        .then(dampedDragAnimation?.modifier ?: Modifier)
                         .clip(pillShape)
                         .background(
                             accentColor.copy(alpha = if (isInDark) 0.25f else 0.16f),

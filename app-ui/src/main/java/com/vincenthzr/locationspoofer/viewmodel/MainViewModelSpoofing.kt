@@ -2,6 +2,8 @@ package com.vincenthzr.locationspoofer.viewmodel
 
 import androidx.lifecycle.viewModelScope
 import com.vincenthzr.locationspoofer.ui.R
+import com.vincenthzr.locationspoofer.data.db.MAX_ROUTE_POINTS
+import com.vincenthzr.locationspoofer.data.db.cappedRoutePointsJson
 import com.vincenthzr.locationspoofer.data.model.RoutePlanStage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -42,12 +44,12 @@ internal fun MainViewModel.startSpoofing(restartApps: Boolean = true, fetchOnlin
 
     realLocationHandoff.cancel()
     settingsRepository.isSpoofingActive = true
-    settingsRepository.lastSpoofedLat = lat.toString()
-    settingsRepository.lastSpoofedLng = lng.toString()
+    settingsRepository.setLastSpoofedPosition(lat, lng)
 
-    viewModelScope.launch {
+    // 存为可取消成员：stopSpoofing 先 cancel，避免停止后协程仍在写配置/复位状态
+    startSpoofingJob?.cancel()
+    startSpoofingJob = viewModelScope.launch {
         _uiState.update { it.copy(isSavingConfig = true) }
-
         if (fetchOnline && state.mockWifi && !hasLocalWifiWithin50m(lat, lng)) {
             fetchWifiFromWigleSync(lat, lng)
         }
@@ -56,6 +58,13 @@ internal fun MainViewModel.startSpoofing(restartApps: Boolean = true, fetchOnlin
         }
 
         evaluateMockCapabilitiesSuspend(lat, lng)
+
+        // launch 体内写配置前复查：期间用户已 stopSpoofing（isSpoofingActive 置 false）就放弃本次启动，
+        // 不再覆盖停止方写入的 desired_config
+        if (!settingsRepository.isSpoofingActive) {
+            _uiState.update { it.copy(isSavingConfig = false) }
+            return@launch
+        }
 
         val updatedState = _uiState.value
         val now = System.currentTimeMillis()
@@ -68,7 +77,8 @@ internal fun MainViewModel.startSpoofing(restartApps: Boolean = true, fetchOnlin
             updatedState.collectedCellJson,
             updatedState.collectedBluetoothJson,
             updatedState.mockWifi && updatedState.canMockWifi,
-            updatedState.mockCell,
+            // 定点启动同样要求有本地基站数据才能 mock_cell：无数据时打开只会让目标 App 收到空环境
+            updatedState.mockCell && updatedState.canMockCell,
             updatedState.mockBluetooth && updatedState.canMockBluetooth,
             updatedState.enableJitter
         )
@@ -140,10 +150,24 @@ internal fun MainViewModel.stopSpoofing(fullStop: Boolean = false) {
     settingsRepository.isSpoofingActive = false
     motionController.onStopped()
     environmentUpdateJob?.cancel()
+    // 取消仍在进行的启动协程：不再写配置、不再复位 isSavingConfig 之外的启动后状态
+    startSpoofingJob?.cancel()
+    startSpoofingJob = null
+    // 取消进行中的路线拉取：停止模拟时加载遮罩回调不再启动新会话
+    fetchRouteJob?.cancel()
+    fetchRouteJob = null
+    // 取消进行中的路线启动收尾（B18-X2）：不再登记路线会话/弹摇杆/回写 isSpoofingActive
+    routeStartJob?.cancel()
+    routeStartJob = null
     viewModelScope.launch {
-        locationRepository.stopSpoofing(context)
+        // prefs 写入与配置写入收进同一 NonCancellable 临界区：即使 ViewModel/协程被取消，
+        // "置 inactive + 写停止配置"也必须完整落地，否则框架里留着 active 会话
+        withContext(NonCancellable) {
+            settingsRepository.isSpoofingActive = false
+            locationRepository.stopSpoofing(context)
+        }
         _uiState.update {
-            it.copy(isSpoofingActive = false)
+            it.copy(isSpoofingActive = false, isSavingConfig = false)
         }
         realLocationHandoff.start()
     }
@@ -241,14 +265,17 @@ internal fun MainViewModel.toggleRestartAppsOnSpoof() {
     _uiState.update { it.copy(restartAppsOnSpoof = newVal) }
 }
 
-private fun MainViewModel.syncMockSettings() {
+// internal：commitSpoofingDialogOptions（弹窗确认的批量提交）也要在确认时同步运行中配置
+internal fun MainViewModel.syncMockSettings() {
     if (!_uiState.value.isSpoofingActive) return
     val state = _uiState.value
     // 只改开关字段，不动位置与路线状态（整份重写会用界面里过时的状态覆盖掉悬浮窗 / 路线的运动状态）
     viewModelScope.launch {
         locationRepository.patchConfig { json ->
             json.put("mock_wifi", state.mockWifi && state.canMockWifi)
-            json.put("mock_cell", state.mockCell)
+            // 与 wifi/bluetooth 同一门控：点位 50m 内没有基站采集数据（cell_json 为空）时不下发
+            // mock_cell，否则目标 App 的真实网络身份被一套空环境假基站顶掉
+            json.put("mock_cell", state.mockCell && state.canMockCell)
             json.put("mock_bluetooth", state.mockBluetooth && state.canMockBluetooth)
             json.put("enable_jitter", state.enableJitter)
         }
@@ -318,9 +345,14 @@ internal fun MainViewModel.toggleContinuousScanning() {
                 val route = com.vincenthzr.locationspoofer.data.db.CollectionRouteRecord(
                     name = context.getString(R.string.collection_route_default_name,
                         java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date())),
-                    pointsJson = kotlinx.serialization.json.Json.encodeToString(
-                        kotlinx.serialization.builtins.ListSerializer(com.vincenthzr.locationspoofer.data.model.RoutePoint.serializer()),
-                        state.collectionRoutePoints),
+                    // 采集路线落库同样套用 MAX_ROUTE_POINTS 上限（B23-F4）：手绘路线不受导入文件大小约束，
+                    // 超大路线的 pointsJson 会让选中/重放时 geometry() 在主线程做 O(n) 解析
+                    pointsJson = cappedRoutePointsJson(
+                        kotlinx.serialization.json.Json.encodeToString(
+                            kotlinx.serialization.builtins.ListSerializer(com.vincenthzr.locationspoofer.data.model.RoutePoint.serializer()),
+                            state.collectionRoutePoints),
+                        MAX_ROUTE_POINTS
+                    ),
                     halfWidthM = 50.0
                 )
                 withContext(NonCancellable) { routeId = environmentDao.insertCollectionRoute(route) }
@@ -388,7 +420,12 @@ internal fun MainViewModel.toggleContinuousScanning() {
                             isContinuousScanning = false,
                             isStoppingCollection = false,
                             pendingCollectionLocations = if (routeId == null) records else emptyList(),
-                            pendingCollectionRoute = savedRoute
+                            pendingCollectionRoute = savedRoute,
+                            // 采集结束清掉残留点：中断/结束后旧点不清会导致下次"开始采集"仍按
+                            // 旧路线 50m 折线判定、静默采不到点；采集中不可能处于绘制态
+                            // （toggleContinuousScanning 已拦截），此处可无条件清
+                            collectionRoutePoints = emptyList(),
+                            isDrawingCollectionRoute = false
                         )
                     }
                     if (requestedStop && savedIds.isEmpty()) {

@@ -68,20 +68,23 @@ fun LocationControlPanel(
     var dragAccumulator by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
 
-    val dragGestureModifier = Modifier.pointerInput(panelState) {
+    val dragGestureModifier = Modifier.pointerInput(panelState, density) {
+        // 折叠/展开切换阈值：按当前屏幕密度把 28dp 手感意图换算为像素，
+        // 避免写死原始像素导致高密度屏轻微滑动即误触发、低密度屏需大幅滑动（B14-F1/F4）
+        val dragThresholdPx = with(density) { 28.dp.toPx() }
         detectVerticalDragGestures(
             onDragStart = { dragAccumulator = 0f },
             onVerticalDrag = { _, dragAmount ->
                 dragAccumulator += dragAmount
             },
             onDragEnd = {
-                if (dragAccumulator > 28f) {
+                if (dragAccumulator > dragThresholdPx) {
                     when (panelState) {
                         LocationPanelState.EXPANDED -> onPanelStateChange(LocationPanelState.DEFAULT)
                         LocationPanelState.DEFAULT -> onPanelStateChange(LocationPanelState.COLLAPSED)
                         LocationPanelState.COLLAPSED -> {}
                     }
-                } else if (dragAccumulator < -28f) {
+                } else if (dragAccumulator < -dragThresholdPx) {
                     when (panelState) {
                         LocationPanelState.COLLAPSED -> onPanelStateChange(LocationPanelState.DEFAULT)
                         LocationPanelState.DEFAULT -> onPanelStateChange(LocationPanelState.EXPANDED)

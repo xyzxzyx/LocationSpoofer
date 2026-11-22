@@ -40,7 +40,9 @@ fun AltitudeSettingsCard(
     onVariationChange: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var slider by remember(variationM) { mutableFloatStateOf(variationM.toFloat()) }
+    var slider by remember(variationM) {
+        mutableFloatStateOf(variationM.coerceIn(0, AltitudeModel.MAX_VARIATION_M).toFloat())
+    }
     val range = slider.toInt()
     val base = altitudeInput.toDoubleOrNull()
 
@@ -86,7 +88,11 @@ fun AltitudeSettingsCard(
 
             OutlinedTextField(
                 value = altitudeInput,
-                onValueChange = onAltitudeChange,
+                onValueChange = { input ->
+                    // 卡内字符级过滤：仅放行有限十进制（可选负号 + 数字 + 至多一个小数点），
+                    // "1e999"/"NaN"/"Infinity" 等非有限值无法键入或整段粘贴进入链路
+                    if (ALTITUDE_INPUT_REGEX.matches(input)) onAltitudeChange(input)
+                },
                 label = { Text(stringResource(R.string.altitude_meter), fontSize = 12.sp) },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
@@ -139,3 +145,6 @@ fun AltitudeSettingsCard(
 
 private fun formatMeters(value: Double): String =
     if (value % 1.0 == 0.0) value.toLong().toString() else String.format(Locale.US, "%.1f", value)
+
+/** 允许进入海拔链路的输入：可选负号 + 数字 + 至多一个小数点；排除 e/N/I 等字符，toDoubleOrNull 只能得到有限数或 null */
+private val ALTITUDE_INPUT_REGEX = Regex("-?[0-9]*\\.?[0-9]*")

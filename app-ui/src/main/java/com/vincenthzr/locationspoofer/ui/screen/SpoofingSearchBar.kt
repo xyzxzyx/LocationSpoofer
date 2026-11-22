@@ -160,7 +160,8 @@ fun performPoiSearch(
     mapEngine: MapEngine,
     keyword: String,
     isDomestic: Boolean = true,
-    onResult: (List<AppPoiItem>) -> Unit
+    /** [requestKeyword] 带回本次请求的关键字：调用方丢弃过期响应（B8-F5） */
+    onResult: (List<AppPoiItem>, String) -> Unit
 ) {
     if (mapEngine == MapEngine.BAIDU) {
         try {
@@ -169,19 +170,22 @@ fun performPoiSearch(
                 OnGetPoiSearchResultListener {
                 override fun onGetPoiResult(result: com.baidu.mapapi.search.poi.PoiResult?) {
                     if (result == null || result.error != com.baidu.mapapi.search.core.SearchResult.ERRORNO.NO_ERROR) {
-                        onResult(emptyList())
+                        onResult(emptyList(), keyword)
                         mPoiSearch.destroy()
                         return
                     }
-                    val items = result.allPoi?.map {
+                    // 平台类型直解引用防 NPE：无坐标的 POI 过滤掉（B8-F4/B8-F2）
+                    val items = result.allPoi?.mapNotNull { poi ->
+                        val location = poi.location ?: return@mapNotNull null
+                        if (!location.latitude.isFinite() || !location.longitude.isFinite()) return@mapNotNull null
                         AppPoiItem(
-                            it.name ?: "",
-                            it.address ?: "",
-                            it.location.latitude,
-                            it.location.longitude
+                            poi.name ?: "",
+                            poi.address ?: "",
+                            location.latitude,
+                            location.longitude
                         )
                     } ?: emptyList()
-                    onResult(items)
+                    onResult(items, keyword)
                     mPoiSearch.destroy()
                 }
 
@@ -199,7 +203,7 @@ fun performPoiSearch(
             mPoiSearch.searchInCity(option)
         } catch (e: Exception) {
             e.printStackTrace()
-            onResult(emptyList())
+            onResult(emptyList(), keyword)
         }
     } else if (mapEngine == MapEngine.GOOGLE) {
         try {
@@ -207,7 +211,7 @@ fun performPoiSearch(
             val key = prefs.getString("google_api_key", "")
             if (key.isNullOrBlank()) {
                 Toast.makeText(context, context.getString(R.string.google_key_required_hint), Toast.LENGTH_LONG).show()
-                onResult(emptyList())
+                onResult(emptyList(), keyword)
                 return
             }
             if (!com.google.android.libraries.places.api.Places.isInitialized()) {
@@ -231,7 +235,7 @@ fun performPoiSearch(
                     val predictions = autocompleteResponse.autocompletePredictions
                     if (predictions.isEmpty()) {
                         Toast.makeText(context, context.getString(R.string.no_search_results), Toast.LENGTH_SHORT).show()
-                        onResult(emptyList())
+                        onResult(emptyList(), keyword)
                         return@addOnSuccessListener
                     }
                     val fetchFields = listOf(
@@ -263,18 +267,18 @@ fun performPoiSearch(
                             .addOnCompleteListener {
                                 completedCount++
                                 if (completedCount == topPredictions.size) {
-                                    onResult(resultList)
+                                    onResult(resultList, keyword)
                                 }
                             }
                     }
                 }
                 .addOnFailureListener { exception ->
                     Toast.makeText(context, "Google Search Error: ${exception.message}", Toast.LENGTH_LONG).show()
-                    onResult(emptyList())
+                    onResult(emptyList(), keyword)
                 }
         } catch (e: Exception) {
             Toast.makeText(context, "Google Search Catch Error: ${e.message}", Toast.LENGTH_LONG).show()
-            onResult(emptyList())
+            onResult(emptyList(), keyword)
         }
     } else {
         try {
@@ -288,14 +292,18 @@ fun performPoiSearch(
                     rCode: Int
                 ) {
                     if (rCode == 1000 && result != null) {
-                        onResult(result.pois?.map {
+                        // 高德分支同样先判空再取经纬度，过滤无坐标 POI（B8-F2）
+                        val items = result.pois?.mapNotNull { poi ->
+                            val point = poi.latLonPoint ?: return@mapNotNull null
+                            if (!point.latitude.isFinite() || !point.longitude.isFinite()) return@mapNotNull null
                             AppPoiItem(
-                                it.title ?: "",
-                                it.snippet ?: "",
-                                it.latLonPoint.latitude,
-                                it.latLonPoint.longitude
+                                poi.title ?: "",
+                                poi.snippet ?: "",
+                                point.latitude,
+                                point.longitude
                             )
-                        } ?: emptyList())
+                        } ?: emptyList()
+                        onResult(items, keyword)
                     } else {
                         if (rCode == 10003 || rCode == 10012 || rCode == 10013 || rCode == 10014 || rCode == 1800 || rCode == 18000) {
                             Toast.makeText(
@@ -310,7 +318,7 @@ fun performPoiSearch(
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
-                        onResult(emptyList())
+                        onResult(emptyList(), keyword)
                     }
                 }
 
@@ -331,7 +339,7 @@ fun performPoiSearch(
                     Toast.LENGTH_LONG
                 ).show()
             }
-            onResult(emptyList())
+            onResult(emptyList(), keyword)
         }
     }
 }

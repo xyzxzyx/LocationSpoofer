@@ -65,7 +65,24 @@ fun SwipeableDataListItem(
     val timeStr =
         remember(item.location.timestamp) { dateFormat.format(Date(item.location.timestamp)) }
 
-    val wifiCount = (if (item.connectedWifi != null) 1 else 0) + item.wifis.size
+    // Wi-Fi 计数按 BSSID（忽略大小写）去重：connectedWifi 与 wifis 可能是同一 AP，
+    // 简单相加会把该 AP 计两次，去重口径与 ModernEditDataDialog.wifiList 保持一致
+    val wifiCount = remember(item) {
+        val seenBssids = mutableSetOf<String>()
+        var count = 0
+        item.connectedWifi?.let { cw ->
+            seenBssids.add(cw.bssid.uppercase())
+            count += 1
+        }
+        item.wifis.forEach { lw ->
+            val bssid = lw.device.bssid.uppercase()
+            if (!seenBssids.contains(bssid)) {
+                seenBssids.add(bssid)
+                count += 1
+            }
+        }
+        count
+    }
     val cellCount = item.cells.size
     val btCount = item.bluetooths.size
 

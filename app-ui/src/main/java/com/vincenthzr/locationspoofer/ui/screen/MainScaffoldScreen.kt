@@ -20,6 +20,7 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -28,6 +29,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -61,8 +63,10 @@ import com.vincenthzr.locationspoofer.ui.screen.settings.ThemeSettingsScreen
 import com.vincenthzr.locationspoofer.ui.screen.settings.rememberAdaptationState
 import com.vincenthzr.locationspoofer.ui.screen.spoofing.SpoofingIntent
 import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
+import com.vincenthzr.locationspoofer.ui.theme.AppColors
 import com.vincenthzr.locationspoofer.viewmodel.MainViewModel
 import com.vincenthzr.locationspoofer.viewmodel.UpdateViewModel
+import com.vincenthzr.locationspoofer.viewmodel.clearMapRecenterRequest
 import com.vincenthzr.locationspoofer.viewmodel.getIgnoredVersion
 import com.vincenthzr.locationspoofer.viewmodel.handleSpoofingIntent
 import com.vincenthzr.locationspoofer.viewmodel.isDomesticEnvironment
@@ -111,11 +115,26 @@ fun MainScaffoldScreen(
     uiState: AppState
 ) {
     val pageCount = BottomTab.values().size
-    var selectedTab by remember { mutableIntStateOf(BottomTab.Location.ordinal) }
+    // rememberSaveable（B12-X2）：Activity 重建（configChanges 未含 locale/fontScale，
+    // 见 AndroidManifest.xml:53）时 Tab 与子页栈恢复，不再退回定位首页。
+    // selectedTab 用 autoSaver 可存的 Int；subScreenStack 是 List<MainSubScreen>，
+    // MainSubScreen 为普通 enum（SubScreenStack.kt），autoSaver 同样可存
+    var selectedTab by rememberSaveable { mutableIntStateOf(BottomTab.Location.ordinal) }
     // 打开的页面，最后一个在最上面
-    var subScreenStack by remember { mutableStateOf(emptyList<MainSubScreen>()) }
+    var subScreenStack by rememberSaveable { mutableStateOf(emptyList<MainSubScreen>()) }
     // 正在画的页面：比 subScreenStack 多出还在滑出去的页面
     val renderedSubScreens = remember { mutableStateListOf<MainSubScreen>() }
+    // 重建恢复（rememberSaveable，B12-X2）后重新播种渲染列表：renderedSubScreens 是承载
+    // 退出动画的渲染源（:495 的渲染循环以它为源），不与恢复的 subScreenStack 对齐的话，
+    // 子页栈恢复了却不渲染（页面看起来退回了首页，但返回键会先"关"一个看不见的页面）。
+    // 只补不在列表里的页面（恢复场景全都要补）；保留已在列表里的（退出动画还在跑，不重播）
+    LaunchedEffect(Unit) {
+        subScreenStack.forEach { page ->
+            if (!renderedSubScreens.contains(page)) {
+                renderedSubScreens.add(page)
+            }
+        }
+    }
     val adaptationState = rememberAdaptationState()
     var mapController by remember { mutableStateOf<AppMapController?>(null) }
     val currentSelectedTab by rememberUpdatedState(selectedTab)
@@ -210,7 +229,8 @@ fun MainScaffoldScreen(
 
     // 启动时初始坐标（模拟中的坐标 / 上次位置 / 当前定位 / 默认坐标）是异步拿到的，
     // 拿到后把地图移过去一次；之后的移动交给用户和各 Tab 自己的逻辑
-    var hasCenteredInitially by remember { mutableStateOf(false) }
+    // remember(mapController)：引擎切换/控制器重建后重新允许一次初始居中（B1-X1）
+    var hasCenteredInitially by remember(mapController) { mutableStateOf(false) }
     LaunchedEffect(mapController, uiState.latitudeInput, uiState.longitudeInput) {
         if (hasCenteredInitially) return@LaunchedEffect
         val controller = mapController ?: return@LaunchedEffect
@@ -219,6 +239,7 @@ fun MainScaffoldScreen(
         // 高德地图刚加载完的一小段时间里会无视镜头移动（相机仍停在 SDK 默认的北京），没开模拟、
         // 真实位置在地图加载后才拿到时就会这样。移动后确认镜头真的到位，没到位稍后重试；
         // 居中之前镜头的变化不算用户选点，免得把北京当成选中的位置存下来
+        var centered = false
         repeat(INITIAL_CENTER_ATTEMPTS) {
             controller.moveCamera(lat, lng, 15f)
             val cameraLat = controller.cameraTargetLat
@@ -226,18 +247,22 @@ fun MainScaffoldScreen(
             if (cameraLat != null && cameraLng != null &&
                 abs(cameraLat - lat) < INITIAL_CENTER_TOLERANCE_DEG && abs(cameraLng - lng) < INITIAL_CENTER_TOLERANCE_DEG
             ) {
-                hasCenteredInitially = true
-                return@LaunchedEffect
+                centered = true
+                return@repeat
             }
             delay(INITIAL_CENTER_RETRY_MS)
         }
-        hasCenteredInitially = true
+        // 重试耗尽保持"未居中"：失败不当成功，镜头对齐后仍会再触发一次
+        hasCenteredInitially = centered
     }
 
     // 视图模型请求的镜头移动（例如停止模拟后自动回到真实位置，效果同点一次"当前定位"）
+    // 消费后立即清空：界面重建时不再重复触发动画（B3-X1）
     LaunchedEffect(uiState.mapRecenterRequest, mapController) {
         val request = uiState.mapRecenterRequest ?: return@LaunchedEffect
-        mapController?.animateCamera(request.lat, request.lng, LOCATE_ME_ZOOM)
+        val controller = mapController ?: return@LaunchedEffect
+        controller.animateCamera(request.lat, request.lng, LOCATE_ME_ZOOM)
+        viewModel.clearMapRecenterRequest()
     }
 
     // 手势松手后页面从缩小的状态滑出去，滑完才还原
@@ -450,7 +475,9 @@ fun MainScaffoldScreen(
                             viewModel = viewModel,
                             uiState = uiState,
                             mapController = mapController,
-                            isActive = true,
+                            // 按当前选中页判定：targetTab 是 AnimatedContent 的目标页，
+                            // 切去别的 tab 时路由页仍可能处于组合里，常量 true 会让它继续消费地图事件
+                            isActive = selectedTab == BottomTab.Route.ordinal,
                             bottomBarHeight = paddingValues.calculateBottomPadding()
                         )
 
@@ -527,6 +554,22 @@ fun MainScaffoldScreen(
             }
         }
 
+        // 系统返回统一走 popSubScreen，但按 renderedSubScreens 的栈顶关：页面滑出转场期间
+        // rendered 顶 ≠ 栈顶，popSubScreen 的守卫让返回变成 no-op，连续两次返回不会多退一层；
+        // 转场结束后 rendered 顶重新等于栈顶，返回恢复正常。不能直接 dropLast(1)：
+        // 两次返回事件在重组前到达会连退两层
+        val popFromSystemBack: () -> Unit = {
+            val page = renderedSubScreens.lastOrNull()
+            if (page != null) {
+                val before = subScreenStack
+                subScreenStack = subScreenStack.popSubScreen(page)
+                if (subScreenStack == before) {
+                    // no-op（滑出途中多按的返回）：与取消手势同样把缩放动画还原，避免页面停在缩小状态
+                    backScope.launch { backProgress.animateTo(0f, tween(BACK_CANCEL_MS)) }
+                }
+            }
+        }
+
         // 所有页面的返回都在这里处理。有页面时才注册，这样排在各 Tab 自己的返回拦截之后、优先生效
         if (renderedSubScreens.isNotEmpty()) {
             if (uiState.predictiveBack && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -538,7 +581,7 @@ fun MainScaffoldScreen(
                             backFromLeftEdge = event.swipeEdge == BackEventCompat.EDGE_LEFT
                             backProgress.snapTo(event.progress)
                         }
-                        subScreenStack = subScreenStack.dropLast(1)
+                        popFromSystemBack()
                     } catch (e: CancellationException) {
                         backScope.launch { backProgress.animateTo(0f, tween(BACK_CANCEL_MS)) }
                         throw e
@@ -548,7 +591,7 @@ fun MainScaffoldScreen(
                 }
             } else {
                 BackHandler(enabled = subScreenStack.isNotEmpty()) {
-                    subScreenStack = subScreenStack.dropLast(1)
+                    popFromSystemBack()
                 }
             }
         }
@@ -657,11 +700,25 @@ private fun SubScreenPage(
             onClose = onClose
         )
 
-        MainSubScreen.AdaptationProgress -> AdaptationProgressScreen(
-            document = adaptationState.document,
-            isDark = isDark,
-            onClose = onClose
-        )
+        MainSubScreen.AdaptationProgress -> {
+            // 文档异步加载（AdaptationState.document 现为 nullable），未就绪时显示加载态
+            val document = adaptationState.document
+            if (document == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(AppColors.background(isDark))
+                ) {
+                    CircularProgressIndicator(Modifier.align(Alignment.Center))
+                }
+            } else {
+                AdaptationProgressScreen(
+                    document = document,
+                    isDark = isDark,
+                    onClose = onClose
+                )
+            }
+        }
 
         MainSubScreen.EnvTokens -> EnvTokensScreen(
             viewModel = viewModel,

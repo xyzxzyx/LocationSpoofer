@@ -137,17 +137,14 @@ class GMapControllerImpl(
         }
         try {
             val bounds = builder.build()
-            try {
-                map.setPadding(paddingLeft, paddingTop, paddingRight, paddingBottom)
-                map.animateCamera(GCameraUpdateFactory.newLatLngBounds(bounds, 0))
-            } catch (t: Throwable) {
-                map.animateCamera(
-                    GCameraUpdateFactory.newLatLngBounds(
-                        bounds,
-                        maxOf(paddingLeft, paddingRight, paddingTop, paddingBottom)
-                    )
-                )
-            }
+            // 用随次生效的 newLatLngBounds 自带 padding（只影响本次镜头解算），不再 map.setPadding——
+            // 那是对共享 GoogleMap 实例的持久修改，主地图跨 Tab 复用，残留 padding 会让之后所有
+            // 程序化镜头按投影中心计算，十字准心与确认选点经纬度系统性不一致。
+            // 与 AMap 的按次 newLatLngBoundsRect / Baidu 自算中心行为对齐。
+            val pad = maxOf(paddingLeft, paddingRight, paddingTop, paddingBottom)
+            map.animateCamera(
+                GCameraUpdateFactory.newLatLngBounds(bounds, if (pad > 0) pad else 1)
+            )
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -178,13 +175,25 @@ class GMapControllerImpl(
     private var cameraFinishListener: ((Double, Double) -> Unit)? = null
     private var cameraMoveListener: ((Double, Double) -> Unit)? = null
 
+    // 最近一次相机移动的触发来源：仅 REASON_GESTURE（用户手势）才转发 target 给下游选点回调，
+    // 程序化镜头（animateCamera/moveCamera/fitBounds/setMapType）触发的移动一律吞掉——
+    // 与 Baidu 的 REASON_GESTURE 过滤（BaiduMapEngineAdapter）对齐，避免行为随引擎漂移，
+    // 也避免程序化镜头停稳后被当成用户选点改写活动定点模拟会话（confirmMapPoint 仅路线
+    // RUNNING 有早退防护）。
+    private var lastCameraMoveReason: Int = GoogleMap.OnCameraMoveStartedListener.REASON_API_ANIMATION
+
     init {
+        map.setOnCameraMoveStartedListener { reason ->
+            lastCameraMoveReason = reason
+        }
         map.setOnCameraMoveListener {
+            if (lastCameraMoveReason != GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE) return@setOnCameraMoveListener
             val target = map.cameraPosition.target
             val gcj = wgs84ToGcj02(target.latitude, target.longitude)
             cameraMoveListener?.invoke(gcj.first, gcj.second)
         }
         map.setOnCameraIdleListener {
+            if (lastCameraMoveReason != GoogleMap.OnCameraMoveStartedListener.REASON_GESTURE) return@setOnCameraIdleListener
             val target = map.cameraPosition.target
             val gcj = wgs84ToGcj02(target.latitude, target.longitude)
             cameraFinishListener?.invoke(gcj.first, gcj.second)

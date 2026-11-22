@@ -2,18 +2,42 @@ package com.vincenthzr.locationspoofer.viewmodel
 
 import androidx.lifecycle.viewModelScope
 import com.vincenthzr.locationspoofer.data.db.LocationRecord
+import com.vincenthzr.locationspoofer.data.db.SavedRouteEntity
+import com.vincenthzr.locationspoofer.data.db.exportJson
+import com.vincenthzr.locationspoofer.data.db.importJson
 import com.vincenthzr.locationspoofer.data.model.ImportExportCounts
 import com.vincenthzr.locationspoofer.data.model.ImportExportSelection
 import com.vincenthzr.locationspoofer.data.model.SavedLocation
 import com.vincenthzr.locationspoofer.data.model.AppMapType
 import com.vincenthzr.locationspoofer.data.model.MapEngine
+import com.vincenthzr.locationspoofer.data.repository.LocationRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 
 // MainViewModel 的环境数据序列化、导出与导入相关扩展函数
+
+/**
+ * 解析 [this] 的 pointsJson 并均匀抽稀到 [maxPoints] 个点后重新序列化。
+ * saved_routes 的 pointsJson 按 org.json 对象数组处理（lat/lng/wait_sec）：
+ * 写入端 LocationRepository.routePointsToJson 与读取端 MainViewModelSettings 都用 wait_sec 键，
+ * 抽稀重序列化必须保持同一键名——此前用 kotlinx RoutePoint 重编码会把 wait_sec 改写成
+ * waitSec，读取端 optDouble("wait_sec") 全部落 0，红绿灯停留静默丢失。
+ * 解析失败（脏数据）时原样返回，交由读取端的既有容错兜底。
+ */
+internal fun SavedRouteEntity.cappedPointsJson(maxPoints: Int): String {
+    val arr = try { org.json.JSONArray(pointsJson) } catch (e: Exception) { return pointsJson }
+    if (arr.length() <= maxPoints) return pointsJson
+    val step = arr.length().toDouble() / maxPoints
+    val capped = org.json.JSONArray()
+    for (idx in 0 until maxPoints) {
+        val obj = arr.optJSONObject((idx * step).toInt().coerceIn(0, arr.length() - 1)) ?: continue
+        capped.put(obj)
+    }
+    return capped.toString()
+}
 
 internal suspend fun MainViewModel.saveEnvironmentData(
     lat: Double,
@@ -394,7 +418,9 @@ internal fun MainViewModel.collectExportCounts(onResult: (ImportExportCounts) ->
     viewModelScope.launch(Dispatchers.IO) {
         val counts = try {
             ImportExportCounts(
-                locations = environmentDao.getAllCompleteLocations().count { it.location.collectionRouteId == null } + environmentDao.getCollectionRoutes().size,
+                // B23-F3：记录数 = 独立点位 + 路线，直接用闲置的轻量 COUNT（getRecordCount），
+                // 不再全量装载 CompleteLocation 设备图后 filter 计数
+                locations = environmentDao.getRecordCount(),
                 savedLocations = settingsRepository.getSavedLocations().size,
                 savedRoutes = locationRepository.getAllSavedRoutesList().size,
                 appCoordinateSystems = settingsRepository.getAppCoordinateSystems().size,
@@ -423,7 +449,8 @@ internal fun MainViewModel.exportEnvironmentData(
     viewModelScope.launch(Dispatchers.IO) {
         try {
             // 未勾选的分类直接留空/留 null，不写进文件
-            val locations = if (selection.locations) environmentDao.getAllCompleteLocations().filter { it.location.collectionRouteId == null } else emptyList()
+            // B23-F3：导出走分批组装查询（只取独立点位），不再一次性全量装载 CompleteLocation 设备图
+            val locations = if (selection.locations) environmentDao.getStandaloneCompleteLocationsPaged() else emptyList()
             val collectionRoutes = if (selection.locations) environmentDao.getCollectionRoutes() else emptyList()
             val savedLocations = if (selection.savedLocations) settingsRepository.getSavedLocations() else emptyList()
             val savedRoutes = if (selection.savedRoutes) locationRepository.getAllSavedRoutesList() else emptyList()
@@ -440,6 +467,8 @@ internal fun MainViewModel.exportEnvironmentData(
                     satelliteCount = settingsRepository.satelliteCount,
                     mapType = settingsRepository.getMapType(),
                     mapEngine = settingsRepository.getMapEngine(),
+                    // 百度个性化样式 ID 与百度 ak 同账号绑定，导出时一并带上（B3-F4）
+                    baiduCustomStyleId = settingsRepository.getBaiduCustomStyleId(),
                     themeMode = settingsRepository.themeMode,
                     floatingBottomBar = settingsRepository.floatingBottomBar,
                     liquidGlass = settingsRepository.liquidGlass,
@@ -478,12 +507,9 @@ internal fun MainViewModel.exportEnvironmentData(
                 apiKeys = apiKeys
             )
 
-            val json = kotlinx.serialization.json.Json {
-                prettyPrint = true
-                encodeDefaults = true
-                ignoreUnknownKeys = true
-            }
-            val jsonStr = json.encodeToString(dataPackage)
+            // 序列化配置收敛为 core-data 的共享常量（单一来源），与契约测试
+            // LocationSpooferDataPackageTest 直接绑定，生产侧调整配置时测试同步生效
+            val jsonStr = exportJson.encodeToString(dataPackage)
 
             // 优先用 "wt"（write + truncate）而不是默认的 "w"：
             // SAF 的 "w" 对多数 DocumentsProvider 不会截断原文件，当新内容比旧内容短时，
@@ -510,14 +536,25 @@ internal fun MainViewModel.exportEnvironmentData(
     }
 }
 
+/** 导入文件大小上限：防止畸形/恶意超大文件在解析期把内存拖爆（OutOfMemoryError） */
+private const val IMPORT_MAX_FILE_BYTES = 10L * 1024 * 1024
+/** 单条路线的点数上限：超出拒绝导入（防 OOM 与绘制卡死） */
+private const val IMPORT_MAX_ROUTE_POINTS = 10_000
+
 /**
  * 兼容入口：解析并全量导入（API 密钥除外，避免静默覆盖掉用户自己的密钥）。
  * 需要按分类选择时走 parseImportPackage + applyImportPackage。
+ * [onComplete] 携带成败与"Google Key 是否被改写"：
+ * 解析失败/落库异常都会收到 (false, false)；成功时第二参为 true 表示导入改写了 Google Key，
+ * UI 需补发重启提示（Places 仅在进程启动期初始化，运行期导入的新 Key 对搜索不生效，B21-F1）。
  */
 
-internal fun MainViewModel.importEnvironmentData(uri: android.net.Uri, onComplete: () -> Unit) {
+internal fun MainViewModel.importEnvironmentData(
+    uri: android.net.Uri,
+    onComplete: (Boolean, Boolean) -> Unit
+) {
     parseImportPackage(uri) { pkg ->
-        if (pkg == null) onComplete()
+        if (pkg == null) onComplete(false, false)
         else applyImportPackage(pkg, ImportExportSelection(), onComplete)
     }
 }
@@ -529,11 +566,22 @@ internal fun MainViewModel.parseImportPackage(
     onParsed: (com.vincenthzr.locationspoofer.data.db.LocationSpooferDataPackage?) -> Unit
 ) {
     viewModelScope.launch(Dispatchers.IO) {
-        val parsed = try {
-            parseImportPackageInternal(uri)
+        // ContentResolver 先查文件大小：超过上限直接拒绝，不读进内存
+        val tooLarge = try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length > IMPORT_MAX_FILE_BYTES } ?: false
         } catch (e: Exception) {
-            e.printStackTrace()
+            false
+        }
+        val parsed = if (tooLarge) {
             null
+        } else {
+            try {
+                parseImportPackageInternal(uri)
+            } catch (e: Throwable) {
+                // Throwable 兜底：畸形数据可能触发 OutOfMemoryError/StackOverflowError 这类 Error
+                e.printStackTrace()
+                null
+            }
         }
         launch(Dispatchers.Main) { onParsed(parsed) }
     }
@@ -543,15 +591,24 @@ private fun MainViewModel.parseImportPackageInternal(
     uri: android.net.Uri
 ): com.vincenthzr.locationspoofer.data.db.LocationSpooferDataPackage? {
     val jsonStr = context.contentResolver.openInputStream(uri)?.use { inputStream ->
-        inputStream.bufferedReader().use { it.readText() }
+        // 读取也按上限截断：部分 provider 不支持 length 查询（length 返回 -1）时的第二道防线。
+        // 不能整读（readBytes/readText 会把整个文件读进内存后才轮到大小判断），
+        // 这里按块读取并累计，一旦超过上限立即拒绝，杜绝读入阶段 OOM。
+        val out = java.io.ByteArrayOutputStream(64 * 1024)
+        val chunk = ByteArray(64 * 1024)
+        var total = 0
+        while (true) {
+            val n = inputStream.read(chunk)
+            if (n < 0) break
+            total += n
+            if (total > IMPORT_MAX_FILE_BYTES) return null
+            out.write(chunk, 0, n)
+        }
+        String(out.toByteArray(), Charsets.UTF_8)
     } ?: return null
 
-    val json = kotlinx.serialization.json.Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        coerceInputValues = true
-        encodeDefaults = true
-    }
+    // 解析配置收敛为 core-data 的共享常量（单一来源），与契约测试绑定
+    val json = importJson
 
     // 1. 优先按标准数据包格式解析（version 2 的文件没有 settings/apiKeys 字段，会落到默认 null）
     val pkg = try {
@@ -587,19 +644,40 @@ private fun MainViewModel.parseImportPackageInternal(
     return pkg
 }
 
-/** 按用户勾选的分类落库，各分类的合并语义与此前保持一致 */
+/** 按用户勾选的分类落库，各分类的合并语义与此前保持一致；[onComplete] 携带成败与"Google Key 是否被改写" */
 
 internal fun MainViewModel.applyImportPackage(
     pkg: com.vincenthzr.locationspoofer.data.db.LocationSpooferDataPackage,
     selection: ImportExportSelection,
-    onComplete: () -> Unit
+    onComplete: (Boolean, Boolean) -> Unit
 ) {
     viewModelScope.launch(Dispatchers.IO) {
+        var ok = true
+        var googleKeyChanged = false
         try {
-            // 安全导入环境定位点 (通过 copy(id = 0) 消除主键冲突，并正确绑定关联设备外键)
+            // 安全导入环境定位点：locations/collectionRoutes 包进单个事务，失败整体回滚；
+            // 采集点位按坐标、路线按 name+pointsJson，与库内已有数据及包内数据双重查重，
+            // 重复导入同一备份不再成倍堆叠（B2-X2）；超限路线（>IMPORT_MAX_ROUTE_POINTS 点）抽稀到上限内
             if (selection.locations) {
-                pkg.locations.forEach { environmentDao.insertCompleteLocationData(it) }
-                pkg.collectionRoutes.forEach { environmentDao.insertCompleteCollectionRoute(it) }
+                // 坐标去重：与已有点位同坐标的不再重复入库（B2-X2/B23-X1）
+                val existing = environmentDao.getAllLocations()
+                val existingKeys = existing.mapTo(HashSet()) { "${it.lat},${it.lng}" }
+                val seenNewKeys = HashSet<String>()
+                val dedupedLocations = pkg.locations.filter { loc ->
+                    val key = "${loc.location.lat},${loc.location.lng}"
+                    !(existingKeys.contains(key) || !seenNewKeys.add(key))
+                }
+                // 路线去重：与库内已有路线（name+pointsJson）比对跳过，并保留包内首次出现，
+                // 避免 insertCompleteCollectionRoute 对每条路线 copy(id=0) 无条件重插
+                val existingRouteKeys = environmentDao.getCollectionRoutes()
+                    .mapTo(HashSet()) { it.route.name to it.route.pointsJson }
+                val seenRouteKeys = HashSet<Pair<String, String>>()
+                val dedupedRoutes = pkg.collectionRoutes.filter { cr ->
+                    val key = cr.route.name to cr.route.pointsJson
+                    !(key in existingRouteKeys || !seenRouteKeys.add(key))
+                }
+                // 单事务落库：任一条失败抛异常整体回滚，不留半份导入
+                environmentDao.insertImportPackageInTransaction(dedupedLocations, dedupedRoutes, IMPORT_MAX_ROUTE_POINTS)
             }
 
             // 合并收藏点位 (避免重复点位)
@@ -613,10 +691,20 @@ internal fun MainViewModel.applyImportPackage(
                 settingsRepository.setSavedLocations(currentSaved)
             }
 
-            // 合并保存的路线
+            // 合并保存的路线：与库内已有路线按 name+pointsJson 查重跳过，包内重复同样只落一条；
+            // saved_routes 无唯一索引，REPLACE 对自增 id=0 无效，不去重会每次必插新行。
+            // 超限路线抽稀到 MAX_PERSISTED_ROUTE_POINTS 内再入库（需先解析 pointsJson 取样点，
+            // 原样插入会让超大 pointsJson 撑大库并拖慢恢复遍历；与采集入库的 routePointsToJson 上限同口径）
             if (selection.savedRoutes && pkg.savedRoutes.isNotEmpty()) {
+                val existingSavedRouteKeys = locationRepository.getAllSavedRoutesList()
+                    .mapTo(HashSet()) { it.name to it.pointsJson }
+                val seenSavedRouteKeys = HashSet<Pair<String, String>>()
                 pkg.savedRoutes.forEach { route ->
-                    locationRepository.insertSavedRouteEntity(route.copy(id = 0))
+                    val key = route.name to route.pointsJson
+                    if (!(key in existingSavedRouteKeys || !seenSavedRouteKeys.add(key))) {
+                        val capped = route.cappedPointsJson(LocationRepository.MAX_PERSISTED_ROUTE_POINTS)
+                        locationRepository.insertSavedRouteEntity(route.copy(id = 0, pointsJson = capped))
+                    }
                 }
             }
 
@@ -627,16 +715,27 @@ internal fun MainViewModel.applyImportPackage(
                 settingsRepository.setAppCoordinateSystems(currentCoords)
             }
 
-            // 软件设置与 API 密钥都是标量配置，没有合并语义，导入即覆盖
+            // 软件设置与 API 密钥都是标量配置，没有合并语义，导入即覆盖；
+            // 数值类字段按 setter 同款 clamp/有限性校验（导入的脏值不再直接进 prefs）
             if (selection.settings) {
                 pkg.settings?.let { s ->
                     settingsRepository.mockWifi = s.mockWifi
                     settingsRepository.mockCell = s.mockCell
                     settingsRepository.mockBluetooth = s.mockBluetooth
                     settingsRepository.enableJitter = s.enableJitter
-                    if (s.altitude.isNotBlank()) settingsRepository.altitude = s.altitude
-                    s.altitudeVariationM?.let { settingsRepository.altitudeVariationM = it }
-                    if (s.satelliteCount.isNotBlank()) settingsRepository.satelliteCount = s.satelliteCount
+                    if (s.altitude.isNotBlank()) {
+                        val alt = s.altitude.toDoubleOrNull()
+                        if (alt != null && alt.isFinite() && alt in -10_000.0..10_000.0) {
+                            settingsRepository.altitude = s.altitude
+                        }
+                    }
+                    s.altitudeVariationM?.let {
+                        settingsRepository.altitudeVariationM = it.coerceIn(0, com.vincenthzr.locationspoofer.utils.AltitudeModel.MAX_VARIATION_M)
+                    }
+                    if (s.satelliteCount.isNotBlank()) {
+                        val sat = s.satelliteCount.toIntOrNull()
+                        if (sat != null) settingsRepository.satelliteCount = sat.coerceIn(4, 32).toString()
+                    }
                     if (s.mapType.isNotBlank()) settingsRepository.setMapType(s.mapType)
                     if (s.mapEngine.isNotBlank()) settingsRepository.setMapEngine(s.mapEngine)
                     s.themeMode?.let { settingsRepository.themeMode = it }
@@ -654,8 +753,18 @@ internal fun MainViewModel.applyImportPackage(
                     s.systemHookPackages?.let { settingsRepository.setSystemHookPackages(it.toSet()) }
                 }
             }
+            // 百度个性化样式 ID 跟 settings 分组走（非凭据，但与百度 ak 同账号绑定，暗色模式要用，B3-F4）；
+            // 旧数据包没有该字段时为 null，保持本机原值
+            if (selection.settings) {
+                pkg.settings?.baiduCustomStyleId?.let {
+                    settingsRepository.setBaiduCustomStyleId(it)
+                }
+            }
             if (selection.apiKeys) {
                 pkg.apiKeys?.let { k ->
+                    // 记录 Google Key 是否被导入改写：Places 只在进程启动期初始化，运行期改 Key
+                    // 对搜索不生效，完成回调需让 UI 补发重启提示（B21-F1 Places 残留）
+                    val googleKeyBefore = settingsRepository.getGoogleApiKey()
                     if (k.amapApiKey.isNotBlank()) settingsRepository.setAmapApiKey(k.amapApiKey)
                     if (k.baiduApiKey.isNotBlank()) settingsRepository.setBaiduApiKey(k.baiduApiKey)
                     if (k.googleApiKey.isNotBlank()) settingsRepository.setGoogleApiKey(k.googleApiKey)
@@ -663,6 +772,16 @@ internal fun MainViewModel.applyImportPackage(
                     if (k.opencellidApiToken.isNotBlank()) {
                         settingsRepository.setOpencellidApiToken(k.opencellidApiToken)
                     }
+                    googleKeyChanged = k.googleApiKey.isNotBlank() && k.googleApiKey != googleKeyBefore
+                }
+                // 导入路径补齐 Key 变更后的 SDK 静态入口重注册（B21-F1）。
+                // applyMapSdkKeys 编译在 LocationApp 类上（companion @JvmStatic 静态方法），
+                // invoke(null, ...) 合法（静态方法忽略 receiver）
+                runCatching {
+                    val appClass = Class.forName("com.vincenthzr.locationspoofer.LocationApp")
+                    val m = appClass.getDeclaredMethod("applyMapSdkKeys", android.content.Context::class.java)
+                    m.isAccessible = true
+                    m.invoke(null, context)
                 }
             }
 
@@ -712,11 +831,15 @@ internal fun MainViewModel.applyImportPackage(
             }
 
             launch(Dispatchers.Main) {
-                onComplete()
+                onComplete(true, googleKeyChanged)
             }
-        } catch (e: Exception) {
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (e: Throwable) {
+            // Throwable 兜底：DAO 异常/Error（如 OOM）都不让协程崩溃，且上报失败给 UI
             e.printStackTrace()
-            launch(Dispatchers.Main) { onComplete() }
+            ok = false
+            launch(Dispatchers.Main) { onComplete(false, false) }
         }
     }
 }

@@ -648,6 +648,7 @@ private fun ReleaseItemCard(
                                 onClick = {
                                     onDownload(releaseDownloadUrl, release.versionName)
                                 },
+                                enabled = uiState.activeDownloadId == null,
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
@@ -670,6 +671,7 @@ private fun ReleaseItemCard(
                                         "${release.versionName}_32bit"
                                     )
                                 },
+                                enabled = uiState.activeDownloadId == null,
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 modifier = Modifier.height(34.dp)

@@ -43,11 +43,11 @@ fun ModernEditDataDialog(
     isDark: Boolean,
     onDismiss: () -> Unit,
     onSave: (lat: Double, lng: Double, placeName: String, remark: String, selectedWifiBssid: String?, selectedBluetoothAddress: String?, selectedCellKey: String?) -> Unit,
-    onSaveWifi: (bssid: String, ssid: String, frequency: Int, level: Int, capabilities: String, vendor: String, isConnected: Boolean, isDesignated: Boolean) -> Unit,
+    onSaveWifi: (bssid: String, ssid: String, frequency: Int, level: Int, capabilities: String, vendor: String, isConnected: Boolean, isDesignated: Boolean, initialBssid: String?) -> Unit,
     onDeleteWifi: (bssid: String) -> Unit,
-    onSaveCell: (cellKey: String, type: String, mcc: Int, mnc: Int, tac: Int, ci: Int, pci: Int, lac: Int, cid: Int, psc: Int, nci: Long, networkId: Int, systemId: Int, basestationId: Int, dbm: Int, isRegistered: Boolean, isDesignated: Boolean) -> Unit,
+    onSaveCell: (cellKey: String, type: String, mcc: Int, mnc: Int, tac: Int, ci: Int, pci: Int, lac: Int, cid: Int, psc: Int, nci: Long, networkId: Int, systemId: Int, basestationId: Int, dbm: Int, isRegistered: Boolean, isDesignated: Boolean, oldCellKey: String?) -> Unit,
     onDeleteCell: (cellKey: String) -> Unit,
-    onSaveBluetooth: (address: String, name: String, scanRecordHex: String, rssi: Int, isDesignated: Boolean) -> Unit,
+    onSaveBluetooth: (address: String, name: String, scanRecordHex: String, rssi: Int, isDesignated: Boolean, oldAddress: String?) -> Unit,
     onDeleteBluetooth: (address: String) -> Unit
 ) {
     var latText by remember(item.location.id) {
@@ -69,6 +69,8 @@ fun ModernEditDataDialog(
     }
 
     var selectedTab by remember { mutableStateOf(EditDataTab.WIFI) }
+    // 坐标输入非法时置位：字段标红 + supportingText 提示
+    var coordError by remember { mutableStateOf(false) }
 
     // Wi-Fi 弹窗状态
     var wifiBeingEdited by remember { mutableStateOf<EditableWifiItem?>(null) }
@@ -332,15 +334,25 @@ fun ModernEditDataDialog(
                                         )
                                         BasicTextField(
                                             value = latText,
-                                            onValueChange = { latText = it },
+                                            onValueChange = {
+                                                latText = it
+                                                coordError = false
+                                            },
                                             textStyle = TextStyle(
                                                 fontSize = 13.5.sp,
-                                                color = MaterialTheme.colorScheme.onSurface,
+                                                color = if (coordError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                                                 fontWeight = FontWeight.SemiBold
                                             ),
                                             singleLine = true,
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                                         )
+                                        if (coordError && (latText.toDoubleOrNull()?.let { !it.isFinite() || it !in -90.0..90.0 } ?: true)) {
+                                            Text(
+                                                text = stringResource(R.string.invalid_coordinates),
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
                                     }
                                 }
 
@@ -363,15 +375,25 @@ fun ModernEditDataDialog(
                                         )
                                         BasicTextField(
                                             value = lngText,
-                                            onValueChange = { lngText = it },
+                                            onValueChange = {
+                                                lngText = it
+                                                coordError = false
+                                            },
                                             textStyle = TextStyle(
                                                 fontSize = 13.5.sp,
-                                                color = MaterialTheme.colorScheme.onSurface,
+                                                color = if (coordError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                                                 fontWeight = FontWeight.SemiBold
                                             ),
                                             singleLine = true,
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                                         )
+                                        if (coordError && (lngText.toDoubleOrNull()?.let { !it.isFinite() || it !in -180.0..180.0 } ?: true)) {
+                                            Text(
+                                                text = stringResource(R.string.invalid_coordinates),
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -667,9 +689,17 @@ fun ModernEditDataDialog(
 
                     Button(
                         onClick = {
-                            val parsedLat = latText.toDoubleOrNull() ?: item.location.lat
-                            val parsedLng = lngText.toDoubleOrNull() ?: item.location.lng
-                            onSave(parsedLat, parsedLng, placeName, remark, selectedWifiBssid, selectedBluetoothAddress, selectedCellKey)
+                            // 坐标校验：解析成功 + isFinite + ±90/±180 才允许保存；
+                            // 非法就地标红提示并阻止保存，不再静默回退旧值
+                            val parsedLat = latText.toDoubleOrNull()
+                            val parsedLng = lngText.toDoubleOrNull()
+                            val latValid = parsedLat != null && parsedLat.isFinite() && parsedLat in -90.0..90.0
+                            val lngValid = parsedLng != null && parsedLng.isFinite() && parsedLng in -180.0..180.0
+                            if (!latValid || !lngValid) {
+                                coordError = true
+                                return@Button
+                            }
+                            onSave(parsedLat!!, parsedLng!!, placeName, remark, selectedWifiBssid, selectedBluetoothAddress, selectedCellKey)
                         },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
@@ -697,10 +727,16 @@ fun ModernEditDataDialog(
                 wifiBeingEdited = null
                 isNewWifiDialog = false
             },
-            onSave = { bssid, ssid, frequency, level, capabilities, vendor, isConnected, isDesignated ->
-                onSaveWifi(bssid, ssid, frequency, level, capabilities, vendor, isConnected, isDesignated)
+            onSave = { bssid, ssid, frequency, level, capabilities, vendor, isConnected, isDesignated, initialBssid ->
+                // 弹窗回传的原键（新建为 null）直接透传：改键时不再用新 BSSID 反查旧条目（改名场景反查必为 null → 留孤儿行）
+                onSaveWifi(bssid, ssid, frequency, level, capabilities, vendor, isConnected, isDesignated, initialBssid)
                 if (isDesignated) {
                     selectedWifiBssid = bssid
+                } else {
+                    // 取消指定：当前指定条目就是这条时清空 selectedWifiBssid（开关失效修复）
+                    if (selectedWifiBssid?.equals(bssid, ignoreCase = true) == true) {
+                        selectedWifiBssid = null
+                    }
                 }
                 wifiBeingEdited = null
                 isNewWifiDialog = false
@@ -735,9 +771,16 @@ fun ModernEditDataDialog(
                 isNewCellDialog = false
             },
             onSave = { cellKey, type, mcc, mnc, tac, ci, pci, lac, cid, psc, nci, networkId, systemId, basestationId, dbm, isRegistered, isDesignated ->
-                onSaveCell(cellKey, type, mcc, mnc, tac, ci, pci, lac, cid, psc, nci, networkId, systemId, basestationId, dbm, isRegistered, isDesignated)
+                // 原键在清空编辑态之前捕获传出（主键当前不可经 UI 修改，仅作一致性加固）
+                val oldCellKey = cellBeingEdited?.cellKey
+                onSaveCell(cellKey, type, mcc, mnc, tac, ci, pci, lac, cid, psc, nci, networkId, systemId, basestationId, dbm, isRegistered, isDesignated, oldCellKey)
                 if (isDesignated) {
                     selectedCellKey = cellKey
+                } else {
+                    // 取消指定：当前指定条目就是这条时清空 selectedCellKey（开关失效修复）
+                    if (selectedCellKey?.equals(cellKey, ignoreCase = true) == true) {
+                        selectedCellKey = null
+                    }
                 }
                 cellBeingEdited = null
                 isNewCellDialog = false
@@ -771,10 +814,16 @@ fun ModernEditDataDialog(
                 btBeingEdited = null
                 isNewBtDialog = false
             },
-            onSave = { address, name, scanRecordHex, rssi, isDesignated ->
-                onSaveBluetooth(address, name, scanRecordHex, rssi, isDesignated)
+            onSave = { address, name, scanRecordHex, rssi, isDesignated, initialAddress ->
+                // 弹窗回传的原地址（新建为 null）直接透传：改键时不再用新 address 反查旧条目（改名场景反查必为 null → 留孤儿行）
+                onSaveBluetooth(address, name, scanRecordHex, rssi, isDesignated, initialAddress)
                 if (isDesignated) {
                     selectedBluetoothAddress = address
+                } else {
+                    // 取消指定：当前指定条目就是这条时清空 selectedBluetoothAddress（开关失效修复）
+                    if (selectedBluetoothAddress?.equals(address, ignoreCase = true) == true) {
+                        selectedBluetoothAddress = null
+                    }
                 }
                 btBeingEdited = null
                 isNewBtDialog = false

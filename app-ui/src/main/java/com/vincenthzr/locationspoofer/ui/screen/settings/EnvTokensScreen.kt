@@ -160,12 +160,14 @@ fun EnvTokensScreen(
                         Spacer(Modifier.height(14.dp))
 
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            // 环境数据源 Token 属于凭据（B11-F3）：掩码显示、默认隐藏，尾部可切换可见性
                             ModernSettingsInput(
                                 label = stringResource(R.string.custom_wigle_token),
                                 value = localWigleToken,
                                 onValueChange = { localWigleToken = it },
                                 placeholder = stringResource(R.string.custom_wigle_token_hint),
-                                isDark = isDark
+                                isDark = isDark,
+                                obscureText = true
                             )
 
                             ModernSettingsInput(
@@ -173,7 +175,8 @@ fun EnvTokensScreen(
                                 value = localOpencellidToken,
                                 onValueChange = { localOpencellidToken = it },
                                 placeholder = stringResource(R.string.custom_opencellid_token_hint),
-                                isDark = isDark
+                                isDark = isDark,
+                                obscureText = true
                             )
                         }
                     }

@@ -15,7 +15,14 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -23,7 +30,12 @@ import com.vincenthzr.locationspoofer.ui.theme.AccentBlue
 
 sealed class MarkdownBlock {
     data class Header(val level: Int, val text: String, val category: String) : MarkdownBlock()
-    data class ListItem(val text: String, val bulletType: String = "bullet") : MarkdownBlock()
+    data class ListItem(
+        val text: String,
+        val bulletType: String = "bullet",
+        /** 编号列表的原始序号文本（如 "1."、"12."），bulletType=="number" 时非空；无序列表为 null */
+        val ordinal: String? = null
+    ) : MarkdownBlock()
     data class Paragraph(val text: String) : MarkdownBlock()
     data class Blockquote(val text: String) : MarkdownBlock()
     data class CodeBlock(val code: String, val language: String = "") : MarkdownBlock()
@@ -123,11 +135,16 @@ fun parseMarkdownBlocks(rawText: String): List<MarkdownBlock> {
         }
 
         if (isNumbered) {
-            val itemText = line.replace(Regex("""^\d+[\.\)]\s*"""), "").trim()
-            if (itemText.isNotEmpty()) {
-                blocks.add(MarkdownBlock.ListItem(itemText, "number"))
+            // 保留原始序号文本（"1." / "12."），渲染端按编号显示，不在此处丢弃
+            val numberedMatch = Regex("""^(\d+[\.\)])\s+(.*)""").matchEntire(line)
+            if (numberedMatch != null) {
+                val ordinal = numberedMatch.groupValues[1]
+                val itemText = numberedMatch.groupValues[2].trim()
+                if (itemText.isNotEmpty()) {
+                    blocks.add(MarkdownBlock.ListItem(itemText, "number", ordinal))
+                }
+                continue
             }
-            continue
         }
 
         // 普通文本段落
@@ -148,6 +165,7 @@ fun RenderMarkdownContent(
     modifier: Modifier = Modifier
 ) {
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val uriHandler = LocalUriHandler.current
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -172,15 +190,28 @@ fun RenderMarkdownContent(
                             .padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
                         verticalAlignment = Alignment.Top
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 7.dp, end = 8.dp)
-                                .size(5.dp)
-                                .clip(CircleShape)
-                                .background(AccentBlue)
-                        )
+                        if (block.bulletType == "number") {
+                            // 编号列表：渲染解析期保留的原始序号（如 "1."），替代无序圆点
+                            Text(
+                                text = block.ordinal.orEmpty(),
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
+                                modifier = Modifier.widthIn(min = 24.dp),
+                                textAlign = TextAlign.End
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 7.dp, end = 8.dp)
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(AccentBlue)
+                            )
+                        }
                         Text(
-                            text = parseInlineMarkdownString(block.text),
+                            text = parseInlineMarkdownString(block.text, uriHandler),
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f)
@@ -190,7 +221,7 @@ fun RenderMarkdownContent(
 
                 is MarkdownBlock.Paragraph -> {
                     Text(
-                        text = parseInlineMarkdownString(block.text),
+                        text = parseInlineMarkdownString(block.text, uriHandler),
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
@@ -218,7 +249,7 @@ fun RenderMarkdownContent(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = parseInlineMarkdownString(block.text),
+                                text = parseInlineMarkdownString(block.text, uriHandler),
                                 fontSize = 12.5.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
                             )
@@ -256,6 +287,7 @@ fun RenderMarkdownContent(
  */
 @Composable
 private fun MarkdownTable(table: MarkdownBlock.Table) {
+    val uriHandler = LocalUriHandler.current
     val statusIndex = table.header.indexOfFirst {
         val h = it.lowercase()
         h.contains("状态") || h.contains("status")
@@ -273,7 +305,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table) {
                 ) {
                     Row(verticalAlignment = Alignment.Top) {
                         Text(
-                            text = parseInlineMarkdownString(row.getOrElse(0) { "" }),
+                            text = parseInlineMarkdownString(row.getOrElse(0) { "" }, uriHandler),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -288,7 +320,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table) {
                         if (index == 0 || index == statusIndex || cell.isBlank() || cell == "—" || cell == "-") return@forEachIndexed
                         val label = table.header.getOrNull(index).orEmpty()
                         Text(
-                            text = parseInlineMarkdownString(if (label.isBlank()) cell else "$label：$cell"),
+                            text = parseInlineMarkdownString(if (label.isBlank()) cell else "$label：$cell", uriHandler),
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
@@ -300,7 +332,10 @@ private fun MarkdownTable(table: MarkdownBlock.Table) {
     }
 }
 
-fun parseInlineMarkdownString(text: String): androidx.compose.ui.text.AnnotatedString {
+fun parseInlineMarkdownString(
+    text: String,
+    uriHandler: UriHandler? = null
+): androidx.compose.ui.text.AnnotatedString {
     return buildAnnotatedString {
         var i = 0
         while (i < text.length) {
@@ -388,15 +423,28 @@ fun parseInlineMarkdownString(text: String): androidx.compose.ui.text.AnnotatedS
                         if (closeParen != -1) {
                             val linkText = text.substring(i + 1, closeBracket)
                             val linkUrl = text.substring(closeBracket + 2, closeParen)
-                            withStyle(
-                                SpanStyle(
+                            val styles = TextLinkStyles(
+                                style = SpanStyle(
                                     color = AccentBlue,
                                     textDecoration = TextDecoration.Underline
                                 )
-                            ) {
-                                pushStringAnnotation(tag = "URL", annotation = linkUrl)
+                            )
+                            // 方案 A：链接可点击。LinkAnnotation.Url 由普通 Text 自动消费，
+                            // Compose 会用 LocalUriHandler 打开 URI，无需 ClickableText。
+                            val linkAnnotation = if (uriHandler != null) {
+                                LinkAnnotation.Url(
+                                    linkUrl,
+                                    styles,
+                                    linkInteractionListener = { annotation ->
+                                        uriHandler.openUri((annotation as LinkAnnotation.Url).url)
+                                    }
+                                )
+                            } else {
+                                // 无 UriHandler 时退回 Compose 默认行为（自动经 LocalUriHandler 打开）
+                                LinkAnnotation.Url(linkUrl, styles)
+                            }
+                            withLink(linkAnnotation) {
                                 append(linkText)
-                                pop()
                             }
                             i = closeParen + 1
                             parsed = true

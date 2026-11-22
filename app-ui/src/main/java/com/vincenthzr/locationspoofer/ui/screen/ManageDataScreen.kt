@@ -48,6 +48,8 @@ import com.vincenthzr.locationspoofer.viewmodel.selectCollectedRoute
 import com.vincenthzr.locationspoofer.viewmodel.saveCollectionRouteInfo
 import com.vincenthzr.locationspoofer.viewmodel.deleteCollectedRoute
 import com.vincenthzr.locationspoofer.viewmodel.selectCollectedLocation
+import com.vincenthzr.locationspoofer.viewmodel.selectCollectedLocationValues
+import com.vincenthzr.locationspoofer.viewmodel.removeFavoriteBySourceLocationId
 import com.vincenthzr.locationspoofer.viewmodel.syncFavoriteCoordinateIfExists
 import com.vincenthzr.locationspoofer.viewmodel.toggleCollectedLocationFavorite
 import org.koin.androidx.compose.koinViewModel
@@ -77,20 +79,37 @@ fun ManageDataScreen(
     var editingRoute by remember { mutableStateOf<com.vincenthzr.locationspoofer.data.db.CollectionRouteRecord?>(null) }
     var deletingRoute by remember { mutableStateOf<com.vincenthzr.locationspoofer.data.db.CollectionRouteRecord?>(null) }
 
-    // 优先按 sourceLocationId 判断是否已收藏（编辑坐标后依然认得出）；
-    // 没有来源 id 的老收藏才退回按坐标匹配。
-    val favoritedLocationIds = remember(uiState.savedLocations) {
-        uiState.savedLocations.mapNotNullTo(HashSet()) { it.sourceLocationId }
+    // DAO 写入失败提示：收集一次错误事件后清空（ManageDataViewModel.saveError）
+    val saveErrorText = stringResource(R.string.collection_info_save_failed)
+    LaunchedEffect(manageDataUiState.saveError) {
+        manageDataUiState.saveError?.let {
+            Toast.makeText(context, saveErrorText, Toast.LENGTH_SHORT).show()
+            manageDataViewModel.consumeSaveError()
+        }
     }
-    val favoritedCoordsFallback = remember(uiState.savedLocations) {
-        uiState.savedLocations.filter { it.sourceLocationId == null }
-            .mapTo(HashSet()) { it.lat to it.lng }
+
+    // "已收藏"判定与收藏删除匹配完全同口径（B15-X2，见 MainViewModelRoute.isLocationFavorited）：
+    // sourceLocationId 优先，无来源 id 的老收藏按 name+lat+lng 回退——角标亮的那条就是
+    // 点击会删除的那条，不再出现"角标已收藏、点击却新增重复收藏"的矛盾
+    val isFavoriteOf = remember(uiState.savedLocations) {
+        { item: CompleteLocation ->
+            com.vincenthzr.locationspoofer.viewmodel.isLocationFavorited(
+                item.location.id,
+                item.location.placeName,
+                item.location.remark,
+                item.location.lat,
+                item.location.lng,
+                uiState.savedLocations
+            )
+        }
     }
 
     LaunchedEffect(mapController, uiState.mapType) {
         mapController?.setMapType(uiState.mapType)
     }
 
+    // 覆盖物重绘跟随数据内容变化执行（编辑坐标后 50m 覆盖圆要跟着挪走，不能留在旧位置）：
+    // 每次 dataList/collectionRoutes 内容重发都 clear + 重画覆盖与路线（恢复 HEAD 的重绘时机）
     LaunchedEffect(mapController, dataList, collectionRoutes) {
         val controller = mapController ?: return@LaunchedEffect
         controller.clear()
@@ -100,11 +119,24 @@ fun ManageDataScreen(
         collectionRoutes.take(20).forEach { route ->
             com.vincenthzr.locationspoofer.ui.components.CollectionRouteMapHelper.draw(controller, route.route, maxOf(8, 160 / maxOf(1, collectionRoutes.size)))
         }
+    }
+
+    // 镜头适配只在地图首次就绪或数据集真正增删时执行（签名 = 数量 + 首条 id）：
+    // 按原 finding 只去掉每次内容更新后的强制镜头拉回，编辑坐标（size/首条 id 不变）不再触发 moveCamera
+    var lastDatasetSignature by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(mapController, dataList, collectionRoutes) {
+        val controller = mapController ?: return@LaunchedEffect
+        val signature = dataList.size * 31 + collectionRoutes.size * 17 +
+                (dataList.firstOrNull()?.location?.id ?: 0L).toInt() * 7 +
+                (collectionRoutes.firstOrNull()?.route?.id ?: 0L).toInt()
+        if (signature == lastDatasetSignature) return@LaunchedEffect
+        lastDatasetSignature = signature
+        val lastLocation = dataList.lastOrNull()?.location
         if (collectionRoutes.isNotEmpty()) {
             val geometry = collectionRoutes.first().route.geometry()
             if (geometry.isNotEmpty()) controller.fitBounds(geometry.map { it.lat to it.lng }, 80)
-        } else if (last != null) {
-            controller.moveCamera(last.lat, last.lng, 15f)
+        } else if (lastLocation != null) {
+            controller.moveCamera(lastLocation.lat, lastLocation.lng, 15f)
         }
     }
 
@@ -332,8 +364,7 @@ fun ManageDataScreen(
                             SwipeableDataListItem(
                                 item = item,
                                 isDark = isDark,
-                                isFavorited = favoritedLocationIds.contains(item.location.id) ||
-                                    favoritedCoordsFallback.contains(item.location.lat to item.location.lng),
+                                isFavorited = isFavoriteOf(item),
                                 onClick = {
                                     viewModel.selectCollectedLocation(item.location.id)
                                     mapController?.animateCamera(
@@ -407,10 +438,13 @@ fun ManageDataScreen(
                 // 坐标可能被改了，同步一下这条记录对应的收藏（如果有），
                 // 不然收藏会因为坐标变了而找不到关联、变成孤儿数据。
                 viewModel.syncFavoriteCoordinateIfExists(currentItem.location.id, lat, lng)
-                viewModel.selectCollectedLocation(currentItem.location.id)
+                // 直接采用弹窗提交的新值更新选中态，不再回读 DB（写入是异步的，立即回读会拿到旧值）
+                viewModel.selectCollectedLocationValues(currentItem.location.id, lat, lng, placeName, remark)
                 editingItem = null
             },
-            onSaveWifi = { bssid, ssid, frequency, level, capabilities, vendor, isConnected, isDesignated ->
+            onSaveWifi = { bssid, ssid, frequency, level, capabilities, vendor, isConnected, isDesignated, initialBssid ->
+                // 编辑场景：弹窗回传的原键（新建为 null）直接传给 VM——改键时不再用新 BSSID 反查旧条目
+                // （改名场景反查必为 null → 不删旧行留孤儿），VM 先删旧键再写新键，杜绝旧 wifi_devices/location_wifi 残留
                 manageDataViewModel.saveOrUpdateLocationWifi(
                     locationId = currentItem.location.id,
                     bssid = bssid,
@@ -420,7 +454,8 @@ fun ManageDataScreen(
                     capabilities = capabilities,
                     vendor = vendor,
                     isConnected = isConnected,
-                    isDesignatedSimulation = isDesignated
+                    isDesignatedSimulation = isDesignated,
+                    oldBssid = initialBssid
                 )
             },
             onDeleteWifi = { bssid ->
@@ -429,7 +464,8 @@ fun ManageDataScreen(
                     bssid = bssid
                 )
             },
-            onSaveCell = { cellKey, type, mcc, mnc, tac, ci, pci, lac, cid, psc, nci, networkId, systemId, basestationId, dbm, isRegistered, isDesignated ->
+            onSaveCell = { cellKey, type, mcc, mnc, tac, ci, pci, lac, cid, psc, nci, networkId, systemId, basestationId, dbm, isRegistered, isDesignated, oldCellKey ->
+                // 原键直接用回调传出的值（主键当前不可经 UI 修改，一致性加固）
                 manageDataViewModel.saveOrUpdateLocationCell(
                     locationId = currentItem.location.id,
                     cellKey = cellKey,
@@ -448,7 +484,8 @@ fun ManageDataScreen(
                     basestationId = basestationId,
                     dbm = dbm,
                     isRegistered = isRegistered,
-                    isDesignated = isDesignated
+                    isDesignated = isDesignated,
+                    oldCellKey = oldCellKey
                 )
             },
             onDeleteCell = { cellKey ->
@@ -457,14 +494,16 @@ fun ManageDataScreen(
                     cellKey = cellKey
                 )
             },
-            onSaveBluetooth = { address, name, scanRecordHex, rssi, isDesignated ->
+            onSaveBluetooth = { address, name, scanRecordHex, rssi, isDesignated, oldAddress ->
+                // 原键直接用回调传出的值（改键时新键反查必为 null），VM 先删旧键再写新键
                 manageDataViewModel.saveOrUpdateLocationBluetooth(
                     locationId = currentItem.location.id,
                     address = address,
                     name = name,
                     scanRecordHex = scanRecordHex,
                     rssi = rssi,
-                    isDesignated = isDesignated
+                    isDesignated = isDesignated,
+                    oldAddress = oldAddress
                 )
             },
             onDeleteBluetooth = { address ->
@@ -588,6 +627,8 @@ fun ManageDataScreen(
                         Button(
                             onClick = {
                                 manageDataViewModel.deleteManageDataSingle(targetItem.location.id)
+                                // 按来源关联同步移除收藏，不留孤儿收藏（sourceLocationId 指向已删记录）
+                                viewModel.removeFavoriteBySourceLocationId(targetItem.location.id)
                                 itemToDelete = null
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE53935)),

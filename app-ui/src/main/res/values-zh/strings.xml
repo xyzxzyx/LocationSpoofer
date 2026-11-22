@@ -8,6 +8,8 @@
     <string name="cancel">取消</string>
     <string name="route_name">路线名称</string>
     <string name="save_success">保存成功！</string>
+    <string name="route_name_duplicate">已存在同名路线，请换个名称保存</string>
+    <string name="route_save_failed">路线保存失败，请重试</string>
     <string name="route_library">路线库</string>
     <string name="no_saved_routes">暂无保存路线</string>
     <string name="route_nodes_count">%d 个节点</string>
@@ -55,8 +57,11 @@
     <string name="close">关闭</string>
     <string name="delete">删除</string>
     <string name="search">搜索</string>
-    <string name="overlay_permission_required">请允许"显示在其他应用上层"，然后再次打开悬浮摇杆</string>
-    <string name="overlay_permission_on_launch">悬浮摇杆需要"显示在其他应用上层"权限，请在打开的页面中允许</string>
+    <string name="overlay_permission_required">请允许\"显示在其他应用上层\"，然后再次打开悬浮摇杆</string>
+    <string name="overlay_permission_on_launch">悬浮摇杆需要\"显示在其他应用上层\"权限，请在打开的页面中允许</string>
+    <string name="background_location_denied_title">未授予后台定位</string>
+    <string name="background_location_denied_text">Android 10 及以上需要在系统设置里把本应用的定位权限设为\"始终允许\"。请打开应用信息页，把位置权限改为\"始终允许\"。</string>
+    <string name="background_location_open_settings">去设置</string>
     <string name="motion_realism_title">运动真实度</string>
     <string name="motion_realism_desc">让速度、步频、海拔和加速度曲线更接近真人</string>
     <string name="realism_level_title">随机强度</string>
@@ -143,6 +148,7 @@
     <string name="restart_hooked_apps_confirm_button">确认重启</string>
     <string name="restart_hooked_apps_done">已重启 %1$d 个应用，请重新打开验证。</string>
     <string name="restart_hooked_apps_empty">系统级模拟里还没有指定应用，LSPosed 作用域里也没有额外勾选应用。</string>
+    <string name="restart_hooked_apps_app_list_separator">"、"</string>
     <string name="copy_diagnostic_info">复制诊断信息</string>
     <string name="initializing_env">正在初始化环境...</string>
     <string name="select_language">选择语言</string>
@@ -159,12 +165,16 @@
     <string name="custom_amap_key_hint">输入您申请的高德地图 API Key</string>
     <string name="custom_baidu_key">百度地图 API Key</string>
     <string name="custom_baidu_key_hint">输入您申请的百度地图 API Key</string>
+    <string name="custom_baidu_style_id">百度个性化地图样式 ID</string>
+    <string name="custom_baidu_style_id_hint">可选，用于暗色模式；与上方 API Key 同账号绑定</string>
+    <string name="baidu_dark_style_load_failed">百度暗色样式加载失败，已启用兜底暗色层</string>
     <string name="custom_google_key">谷歌搜索 / 路线 API Key</string>
     <string name="custom_google_key_hint">输入开通了 Places API (New) 和 Routes API 的 Key</string>
     <string name="google_key_required_hint">使用谷歌地图搜索前，请先在 设置 → 地图配置 中填写谷歌搜索 / 路线 API Key</string>
     <string name="copy">复制</string>
     <string name="copied_to_clipboard">已复制到剪贴板</string>
-    <string name="restart_required_hint">修改 API Key 后需重启应用才能完全生效。</string>
+    <string name="restart_required_hint">修改谷歌 API Key 后需重启应用才能完全生效。</string>
+    <string name="route_point_limit_reached">路线点已达上限，不再添加更多点位</string>
     <string name="check_updates">检查更新</string>
     <string name="check_updates_desc">从 GitHub 获取最新版本</string>
     <string name="download">下载</string>
@@ -235,6 +245,8 @@
     <string name="token_status_invalid">无效</string>
     <string name="token_status_empty">未填写</string>
     <string name="token_status_network">连不上服务器，未能检测</string>
+    <string name="token_status_rate_limited">服务器限流（429），未能检测</string>
+    <string name="token_status_server_error">服务器出错（5xx），未能检测</string>
     <string name="token_status_wigle_format">格式不对，请填账户页 Show my token 下的 Encoded for use</string>
     <string name="online_wifi_found">%1$s：获取到附近 %2$d 个 Wi-Fi</string>
     <string name="online_cell_found">%1$s：获取到附近 %2$d 个基站</string>
@@ -317,6 +329,7 @@
     <string name="install_new_version">安装新版本</string>
     <string name="downloading_progress">正在下载更新 (%d%%)</string>
     <string name="update_download_failed">下载失败：%s。请检查网络后重试</string>
+    <string name="update_install_manual_hint">未找到可用于安装更新的应用。请手动安装已下载的 APK：%s</string>
     <string name="update_now_64">立即更新 (64位)</string>
     <string name="update_now">立即更新</string>
     <string name="download_32_compat">32位兼容包</string>
@@ -362,8 +375,11 @@
     <string name="engine_baidu_short">百度</string>
     <string name="engine_google_short">谷歌</string>
     <string name="reading_signature">正在读取签名...</string>
+    <string name="signature_read_failed">签名读取失败</string>
     <string name="env_datasource_tokens_title">环境数据源 Token</string>
     <string name="env_datasource_tokens_desc">用于在线检索周边基站与 Wi-Fi 信号</string>
+    <string name="token_show">显示密钥</string>
+    <string name="token_hide">隐藏密钥</string>
     <string name="run_mode_title">运行模式与适配</string>
     <string name="run_mode_desc">Root 或免 Root、权限检查和适配进度</string>
     <string name="run_mode_chip_root">Root</string>
@@ -426,8 +442,7 @@
     <string name="route_plan_failed_fallback_straight">路线规划失败或部分失败，使用直线模拟</string>
     <string name="route_request_exception">路线请求异常: %s</string>
     <string name="amap_api_exception_format">高德API异常(码:%1$d): %2$s</string>
-    <string name="amap_quota_exhausted_fallback_format">高德API调用失败(可能是额度耗尽)，将退回直线模拟！
-错误详情: %s</string>
+    <string name="amap_quota_exhausted_fallback_format">高德API调用失败(可能是额度耗尽)，将退回直线模拟！\n错误详情: %s</string>
     <string name="amap_search_failed_quota">高德搜索API调用失败(可能是额度耗尽)，请检查控制台或更换Key！</string>
     <string name="amap_search_failed_code_format">高德搜索失败(错误码:%d)</string>
     <string name="amap_search_exception_format">高德搜索异常(可能是额度耗尽)：%s</string>
@@ -445,6 +460,15 @@
     <string name="wifi_ssid_label">Wi-Fi 名称 (SSID)</string>
     <string name="wifi_ssid_hint">例如: MyHome_5G</string>
     <string name="wifi_bssid_label">MAC 物理地址 (BSSID)</string>
+    <string name="wifi_bssid_invalid">MAC 格式不正确，请使用 XX:XX:XX:XX:XX:XX（十六进制）</string>
+    <string name="wifi_bssid_empty">BSSID 必填，不能为空</string>
+    <string name="bt_input_invalid">MAC 或广播包格式不正确：MAC 为 12 位十六进制；广播包须为整字节十六进制</string>
+    <string name="signal_strength_very_strong">%1$d 极强</string>
+    <string name="signal_strength_good">%1$d 良好</string>
+    <string name="signal_strength_fair">%1$d 一般</string>
+    <string name="signal_strength_weak">%1$d 微弱</string>
+    <string name="cell_input_invalid">数值超出该制式的合法范围，修正后才能保存</string>
+    <string name="cell_nci_label">NCI（NR 身份，最长 36 位）</string>
     <string name="wifi_bssid_hint">例如: AA:BB:CC:11:22:33</string>
     <string name="wifi_level_label">信号强度 (RSSI: %1$d dBm)</string>
     <string name="wifi_freq_label">工作频率 (Frequency)</string>
@@ -553,6 +577,7 @@
     <string name="collection_route_add_point">添加路点</string>
     <string name="collection_route_done">完成绘制</string>
     <string name="collection_route_undo">撤销</string>
+    <string name="collection_route_map_loading">等待地图加载完成…</string>
     <string name="collection_route_edit_drawing">编辑路线</string>
     <string name="collection_route_start">开始路线采集</string>
     <string name="collection_route_center">路点中心标记</string>
@@ -568,6 +593,8 @@
     <string name="user_api_key_required_hint">本应用不内置任何地图 Key，请自行到各地图开放平台申请后填写。申请时需要的包名和 SHA1 见“运行环境与签名”页。自动模式优先使用高德地图，没填高德 Key 时使用百度地图；地图显示、搜索和路线规划都用同一家。谷歌路线规划需要该 Key 开通 Routes API。</string>
     <string name="map_key_missing_hint">未填写%1$s地图 API Key，搜索和路线规划将无法使用。请到 设置 → 地图配置 中填写。</string>
     <string name="route_plan_no_key">未填写高德、百度或谷歌 Key，无法规划真实路线，改用直线模拟</string>
+    <string name="route_need_more_points">路线「%1$s」不足 2 个点，无法载入</string>
+    <string name="route_delete_not_found">路线「%1$s」已不存在</string>
     <string name="route_travel_walk">步行路线</string>
     <string name="route_travel_drive">驾车路线</string>
     <string name="map_key_missing_auto_hint">还没有填写任何地图 API Key，搜索和路线规划将无法使用。请到 设置 → 地图配置 中填写高德或百度地图 API Key。</string>

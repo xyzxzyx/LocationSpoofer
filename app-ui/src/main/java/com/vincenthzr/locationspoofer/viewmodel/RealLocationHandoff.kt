@@ -69,7 +69,8 @@ class RealLocationHandoff(
                 mockWifi = false,
                 mockCell = false,
                 mockBluetooth = false,
-                enableJitter = false
+                enableJitter = false,
+                isPostStopHandoff = true
             )
             val stopListening = keepGmsListening()
             try {
@@ -105,7 +106,15 @@ class RealLocationHandoff(
     fun finishNow() {
         val running = job?.isActive == true
         cancel()
-        if (running && !settingsRepository.isSpoofingActive) scope.launch { locationRepository.stopSpoofing(context) }
+        if (running && !settingsRepository.isSpoofingActive) {
+            // 赋给 job 跟踪，后续 start() / cancel() 能撤回尚未执行的迟到 stop；
+            // 协程体内再复查一次标志（与 start() 第 62/81 行的守卫对称）：
+            // 交还期间若又开始了新的模拟（如 Tasker 路径只置标志、不调 cancel()），
+            // 这个迟到的 stop 不能把刚写入的 active=true 配置停掉、杀掉新会话
+            job = scope.launch {
+                if (!settingsRepository.isSpoofingActive) locationRepository.stopSpoofing(context)
+            }
+        }
     }
 
     /** 新的模拟开始时取消还没走完的交还过程，免得它稍后把新模拟停掉 */

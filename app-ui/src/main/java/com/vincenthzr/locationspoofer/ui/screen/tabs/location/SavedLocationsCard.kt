@@ -3,7 +3,7 @@ package com.vincenthzr.locationspoofer.ui.screen.tabs.location
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -167,16 +167,40 @@ fun SavedLocationsCard(
                         .heightIn(max = 260.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(
-                        items = savedLocations,
-                        key = { "${it.name}_${it.lat}_${it.lng}" }
-                    ) { loc ->
-                        SavedLocationItemRow(
-                            location = loc,
-                            isDark = isDark,
-                            onSelect = { onSelect(loc) },
-                            onDelete = { onDelete(loc) }
-                        )
+                    // 兜底：两条无来源收藏同名同坐标时 key 仍可能重复（Compose 直接崩）。
+                    // 先对条目做二次去重判定，重复键时退化为 itemsIndexed 用下标区分
+                    val keys = savedLocations.map { loc ->
+                        if (loc.sourceLocationId != null) "src_${loc.sourceLocationId}"
+                        else "${loc.name}_${loc.lat}_${loc.lng}"
+                    }
+                    val hasDuplicateKeys = keys.size != keys.toSet().size
+                    if (hasDuplicateKeys) {
+                        itemsIndexed(
+                            items = savedLocations,
+                            key = { index, loc ->
+                                if (loc.sourceLocationId != null) "src_${loc.sourceLocationId}_$index"
+                                else "${loc.name}_${loc.lat}_${loc.lng}_$index"
+                            }
+                        ) { _, loc ->
+                            SavedLocationItemRow(
+                                location = loc,
+                                isDark = isDark,
+                                onSelect = { onSelect(loc) },
+                                onDelete = { onDelete(loc) }
+                            )
+                        }
+                    } else {
+                        itemsIndexed(
+                            items = savedLocations,
+                            key = { index, _ -> keys[index] }
+                        ) { index, loc ->
+                            SavedLocationItemRow(
+                                location = loc,
+                                isDark = isDark,
+                                onSelect = { onSelect(loc) },
+                                onDelete = { onDelete(loc) }
+                            )
+                        }
                     }
                 }
             }
