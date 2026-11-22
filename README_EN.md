@@ -122,7 +122,6 @@ Real GPS receivers naturally output coordinates with white-noise characteristics
 
 ### 6. Step Sensor & Motion Simulation
 * **In-process Step Linkage**: Hooks `SensorManager`, taking over `Sensor.TYPE_STEP_COUNTER` (cumulative steps) and `Sensor.TYPE_STEP_DETECTOR` (step pulses); accelerometer events are rewritten into a synthetic gait waveform (compatible with obfuscated SDKs that count steps themselves).
-* **System-level Step Fallback (native, new in 4.0.1)**: `native/locaccel` (rebuilt from 3.0.19's `liblocation_accel.so`) hooks the `SensorService` event dispatch layer inside system_server and injects step cadence and gait acceleration **globally** for whitelisted uids — **fitness apps do not need to be added to the LSPosed scope**. Cadence shares the same source as `calculateAutoCadence`; the cloud channel from v3 (installCloud/ECDSA) has been fully stripped.
 * **Speed-to-Cadence Translation**: In walking/running route modes, steps increase smoothly based on simulated distance and stride length (`~0.7m/step`); on arrival or pause the cadence follows the speed gate to zero — no more "location stopped but steps keep climbing".
 
 ### 7. Route Planning & Traffic Light Simulation
@@ -322,7 +321,9 @@ Spoofing can be started or stopped with broadcasts sent to the app's package `co
 | `com.vincenthzr.locationspoofer.STOP` | none | Stop spoofing, same as the notification's "Stop" |
 
 > [!WARNING]
-> These broadcasts need no permission, so any installed app can send them. They can only start spoofing at one of your saved favourites or stop it; arbitrary coordinates are not accepted.
+> These two broadcasts are protected by the custom signature-level permission `com.vincenthzr.locationspoofer.permission.CONTROL_SPOOFING`: the sender must hold that permission or the system silently drops the broadcast. Regular third-party apps cannot forge the signature, so spoofing can no longer be toggled imperceptibly; senders can only target your saved favourites, never arbitrary coordinates.
+
+**Authorizing external automation apps**: a signature-level permission is granted only to apps signed with the same signing key as this project. If you need Tasker / MacroDroid or similar tools to keep controlling spoofing, sign your automation app with the same keystore configured in `keystore.properties` + `local.keystore`, or fork this project and reuse the `com.vincenthzr.locationspoofer.START` / `STOP` broadcasts in your automation app. Note: `adb shell pm grant` can only grant runtime permissions, never signature-level ones, so there is no command-line way to bypass the signature check.
 
 ---
 

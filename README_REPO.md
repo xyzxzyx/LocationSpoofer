@@ -13,7 +13,7 @@ Xposed/LSPosed 模块：Root 模式下在 `system_server` 内拦截系统定位�
 - **NMEA 重写**（`NmeaRewrite`）：RMC/GGA/GLL/GSA/GSV 全句式改写，句序超出模拟星历整句丢弃，杜绝真实星历反推真实位置
 - **路线模拟**（`RoutePath` + `RouteEngine`）：闭环判定阈值 30m、`SessionStartAnchor` 修起点偏差、确定性抖动（`LocationJitter`，跨进程/通道同帧同偏移）
 - **Wi-Fi / 基站 / 蓝牙 / 连接性** 全套系统服务 hook，按 `mock_wifi/mock_cell/mock_bluetooth` 门控，空环境数据自动透传真实环境（防"无法连接网络"误判）
-- **步频模拟**：进程内 `SensorStepHooker` + 系统级 `SystemAccelHooker`（native `liblocation_accel.so`，重建自 3.0.19）双通道
+- **步频模拟**：进程内 `SensorStepHooker` 单通道（SensorManager hook）
 - **厂商适配**（`VendorRegistry`）：AOSP 兜底 + HyperOS/ColorOS/OneUI/OriginOS/MagicOS/Flyme 家族适配器，ColorOS 16 有版本级适配器
 
 ### 后台保活（2026-11-17 新增，见下文"为什么需要它"）
@@ -50,13 +50,12 @@ gradlew.bat test lint :app:assembleRelease --continue   # 全量门禁
 模块工程结构：
 
 ```
-app/         壳 + JNI（native/locaccel → app/src/main/jniLibs）
+app/         壳工程
 app-ui/      Compose UI + MainViewModel 分片
 core-data/   状态/配置/仓库层（SpoofingState、ConfigManager、MotionController）
 core-geo/    纯几何/抖动/海拔（可 JVM 单测）
 service/     前台保活服务、BootReceiver、悬浮摇杆
 xposed/      模块主体（hooks/、vendor/、diagnostics/、utils/）
-native/      locaccel C++（重建的系统级步频引擎）
 ```
 
 ## 为什么需要后台保活（字段排查实录摘要）
@@ -72,11 +71,10 @@ ColorOS 16 真机（PLR110）实测：目标应用切后台 ~1 秒即被按 `Cac
 ## 排查工具
 
 - `xposed/src/main/.../diagnostics/HookStatus.kt`：每个系统进程把 hook 命中情况落盘 JSON
-- 探针日志（`[KeepAlive]`、`[DispatchProbe]`、`[SysAccel]`）默认开启，量已节流（5s/60s 去重）；生产发布前可按 field-fixes 文档移除 INSTR-TEMP 段
+- 探针日志（`[KeepAlive]`、`[DispatchProbe]`）默认开启，量已节流（5s/60s 去重）；生产发布前可按 field-fixes 文档移除 INSTR-TEMP 段
 
 ## 相关文档
 
 - [docs/FIELD-FIXES-2026-11-17.md](docs/FIELD-FIXES-2026-11-17.md) —— 本轮真机排查的完整根因链与修复清单
 - [ADAPTATION_PROGRESS.md](ADAPTATION_PROGRESS.md) —— 各 ROM 家族真机验证状态（只登记实测结果）
-- [native/locaccel/README.md](native/locaccel/README.md) —— 系统级步频引擎的钩点定位与 uid 探测设计
 - [xposed/src/main/.../vendor/README.md](xposed/src/main/java/com/vincenthzr/locationspoofer/xposed/hooks/vendor/README.md) —— 新 ROM 适配流程

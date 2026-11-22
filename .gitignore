@@ -40,3 +40,14 @@ app/release/
 
 # Custom Gradle Home
 .gradle_home/
+
+# ─── Scratch / 临时分析文件（不入库）─────────────────────
+# D:\dingwei 工作目录里产生的分析草稿、diff 快照、javap 反汇编等
+/_arb*
+/_tmp*
+/_r21*
+/_loc_review*
+/RootDiagnosticsDialogs.kt
+/WifiConnectionInfoHooker.kt
+/$null
+/nul*

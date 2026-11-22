@@ -123,7 +123,6 @@
 
 ### 6. 传感器与步频模拟
 * **进程内计步联动**：Hook `SensorManager`，接管 `Sensor.TYPE_STEP_COUNTER`（总步数）和 `Sensor.TYPE_STEP_DETECTOR`（单步脉冲），加速度计事件重写为步态合成波形（适配自计步的加固 SDK）。
-* **系统级步频兜底（native，4.0.1 新增）**：`native/locaccel`（重建自 3.0.19 的 `liblocation_accel.so`）在 system_server 内 hook `SensorService` 事件派发层，对白名单 uid **全局**注入步频与步态加速度——**运动应用不需要加入 LSPosed 作用域**。步频与 `calculateAutoCadence` 同源，云端通道（v3 的 installCloud/ECDSA）已全部剥离。
 * **步态频率计算**：路线模拟步行/跑步状态下按移动距离与步长自动生成平滑递增步数；到达终点或暂停时步频跟随速度门控归零，不会出现"位置停了步数还在涨"。
 
 ### 7. 路线规划与红绿灯模拟
@@ -322,7 +321,9 @@ LSPosed 模块没有生效时，软件自动使用免 Root 模式，通过系统
 | `com.vincenthzr.locationspoofer.STOP` | 无 | 停止模拟，效果同通知栏的"停止模拟" |
 
 > [!WARNING]
-> 这两个广播不需要权限，手机上任何应用都能发送。它们只能在你自己保存的收藏点之间开始模拟或停止模拟，不能传入任意坐标。
+> 这两个广播受自定义签名级权限 `com.vincenthzr.locationspoofer.permission.CONTROL_SPOOFING` 保护：广播发送方必须持有该权限才能触发，否则系统会直接丢弃广播。普通第三方应用无法伪造签名，因此不能再无感地开关模拟；发送方只能使用保存的收藏点，不能传入任意坐标。
+
+**外部自动化应用的授权方式**：签名级权限只授予与本项目使用同一签名密钥签名的应用。如果你需要用 Tasker / MacroDroid 等自动化工具继续控制模拟开关，请用与 LocationSpoofer 相同的签名密钥（`keystore.properties` + `local.keystore` 中配置的密钥）给你的自动化触发器应用签名后安装；也可以直接 fork 本项目、在自动化应用中复用 `com.vincenthzr.locationspoofer.START` / `STOP` 广播。注意：`adb shell pm grant` 只能授予运行时权限，无法授予签名级权限，因此不存在绕过签名校验的命令行授权方式。
 
 ---
 

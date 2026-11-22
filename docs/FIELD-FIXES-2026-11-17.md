@@ -1,4 +1,4 @@
-# 字段排查与修复实录（2026-11-16 ~ 2026-11-17）
+﻿# 字段排查与修复实录（2026-11-16 ~ 2026-11-17）
 
 > 对应症状：hook 运动校园（`com.zjwh.android_wh_physicalfitness`）后切后台出现「定位刷新迟缓 / 需要重新加载 / 轨迹瞬移到目标点 / 切后台久了丢路线数据」。
 > 设备：OnePlus PLR110（ColorOS 16.1.0 / Android 16 / API 36，KernelSU + LSPosed API 102）。
@@ -90,7 +90,7 @@ ColorOS 把「无前台组件」的后台进程按 **`Cached(nirvana)[(cch-empty
 
 ## 仍开放的问题
 
-- **locaccel native 加载失败**（`libshadowhook.so not found` in LSPosed classloader namespace）——`.so` 物理在 APK 且已 extract，是 LSPosed 模块 classloader 的 linker namespace 隔离；步频兜底特性暂不可用，主定位链路不受影响。待专项：通过 `System.load` 已加载路径或改为 dlopen 系统命名空间
+- ~~**locaccel native 加载失败**（`libshadowhook.so not found` in LSPosed classloader namespace）~~——2026-11-21 已随系统级步频引擎整体移除而关闭：`SystemAccelHooker` / `SystemAccelNative` / `ShadowHookStubs` / `native/locaccel` 及打包的 `liblocation_accel.so` 已删除，步频模拟只保留进程内 `SensorStepHooker` 单通道，主定位链路不受影响
 - 路径 C（system 拉活）的三层证据（tick probe → system start FGS ok → FGS promoted）真机验证进行中
 - ColorOS 对**持有 FGS 的进程**是否仍会回收（我们的前提"OS 尊重 FGS"）——待字段复测确认
 
