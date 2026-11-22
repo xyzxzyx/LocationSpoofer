@@ -60,7 +60,12 @@ internal fun LocationHooker.hookMiuiBlurLocation(classLoader: ClassLoader) {
     var hooked = 0
     hooked += hookBlurMethod(blurClazz, "getBlurryLocation") { chain, config, _ ->
         val original = runCatching { chain.proceed() }.getOrNull()
-        rewriteBlurryLocation(config, original)
+        // B39-F3：把调用方包名传给改写器，与主投递链的 recipientPackage(pkg) 模式对齐——
+        // system_server 进程里 currentPackageName 固定为 "android"（LocationHooker.handleLoadPackage
+        // 以 "android" 进入），单参 getCurrentSpoofedMotion 按 "android" 查 app_coordinate_systems
+        // 必未命中，同一目标 App 从模糊链路与主链会拿到相差数百米的两套坐标
+        val callerPkg = SystemHookUtils.extractPackageName(chain.args)
+        rewriteBlurryLocation(config, original, callerPkg)
     }
     hooked += hookBlurMethod(blurClazz, "getBlurryCellLocation") { _, config, method ->
         rewriteBlurryCellLocation(classLoader, config, method)
@@ -117,10 +122,16 @@ private fun LocationHooker.hookBlurMethod(
  * getBlurryLocation 返回值改写：Location / 位置容器 → 当前帧伪造坐标。
  * MIUI 的模糊容器形态未知，按 Location / List / 带 mLocations 字段的容器三种形态处理，
  * 其余形态整包抑制（绝不透传真实模糊位置）。
+ *
+ * [callerPkg]：getBlurryLocation 的调用方包名（hookBlurMethod 已用 extractPackageName 从参数里
+ * 提取过）。传给 getCurrentSpoofedMotion 后坐标按包名取帧：用户在"配置应用坐标系"里给该 App
+ * 配的坐标系才会命中（getCurrentSpoofedMotion → getAppTargetCoordinate 按 packageName 查
+ * app_coordinate_systems），与主投递链 getCurrentSpoofedMotion("WGS-84", recipientPackage(pkg))
+ * 共用同一帧坐标。提取不到（null）时保持旧行为按当前进程包名（system_server 里即 "android"）查。
  */
-private fun LocationHooker.rewriteBlurryLocation(config: JSONObject, original: Any?): Any? {
+private fun LocationHooker.rewriteBlurryLocation(config: JSONObject, original: Any?, callerPkg: String?): Any? {
     try {
-        val motion = getCurrentSpoofedMotion("WGS-84") ?: return null
+        val motion = getCurrentSpoofedMotion("WGS-84", callerPkg) ?: return null
         val altitude = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
         val accuracy = getJitteredAccuracy()
         val cl = Location::class.java.classLoader
@@ -131,9 +142,24 @@ private fun LocationHooker.rewriteBlurryLocation(config: JSONObject, original: A
             null -> null
             is Location -> fake(original.provider) ?: suppressOnce("buildFakeLocation failed")
             is List<*> -> {
-                val template = original.firstOrNull() as? Location
-                val newFake = fake(template?.provider)
-                if (newFake == null) suppressOnce("buildFakeLocation failed") else ArrayList(listOf(newFake))
+                // B39-F4：逐条按其自身 provider 造伪造项，保持条目数与真实模糊容器一致
+                //（此前只以 firstOrNull 作模板造 1 条整体替换，条目计数交叉比对露馅）。
+                // 空容器 0→0 保持原样（与主链 fakeArgs 对空 List 透传一致，空列表无真实位置可泄露）；
+                // null / 非 Location 条目无法改写，按本文件 fail-closed 规则整包抑制
+                if (original.isEmpty()) return original
+                val rewritten = original.map { item ->
+                    when {
+                        item is Location -> fake(item.provider)
+                        else -> return suppressOnce("unrewritable blurry list entry ${item?.javaClass?.name}")
+                    }
+                }
+                when {
+                    rewritten.all { it == null } -> suppressOnce("buildFakeLocation failed")
+                    rewritten.any { it == null } ->
+                        // 宁可整包抑制，不放行条目数被压缩的残缺容器
+                        suppressOnce("buildFakeLocation failed (partial)")
+                    else -> ArrayList(rewritten)
+                }
             }
             else -> {
                 // 仓内 XposedHelpers 未公开 findField，这里就地沿类层级找 mLocations
@@ -151,12 +177,32 @@ private fun LocationHooker.rewriteBlurryLocation(config: JSONObject, original: A
                     found
                 }.getOrNull()
                 if (locationsField != null) {
-                    val template = (locationsField.get(original) as? List<*>)?.firstOrNull() as? Location
-                    val newFake = fake(template?.provider)
-                    if (newFake != null) {
-                        locationsField.set(original, ArrayList(listOf(newFake)))
-                        original
-                    } else suppressOnce("buildFakeLocation failed")
+                    // B39-F4：逐元素按其自身 provider 改写后原位 set 回同长列表，保持容器条目数。
+                    // null / 非 Location 条目无法改写，与 List 分支同规则整包抑制（fail-closed）
+                    val locations = locationsField.get(original) as? List<*>
+                    if (locations == null) {
+                        suppressOnce("unreadable mLocations container")
+                    } else if (locations.isEmpty()) {
+                        original // 空 mLocations 无内容可改写，保持原空容器，不凭空造条目
+                    } else {
+                        val rewritten = locations.map { item ->
+                            when {
+                                item is Location -> fake(item.provider)
+                                else -> return suppressOnce("unrewritable blurry entry ${item?.javaClass?.name}")
+                            }
+                        }
+                        when {
+                            rewritten.all { it == null } ->
+                                suppressOnce("buildFakeLocation failed")
+                            rewritten.any { it == null } ->
+                                // 宁可整包抑制，不放行条目数被压缩的残缺容器
+                                suppressOnce("buildFakeLocation failed (partial)")
+                            else -> {
+                                locationsField.set(original, ArrayList(rewritten))
+                                original
+                            }
+                        }
+                    }
                 } else {
                     suppressOnce("unknown blurry container ${original.javaClass.name}")
                 }

@@ -83,42 +83,50 @@ internal fun buildScanRecordBytes(name: String, hexRecord: String, address: Stri
         if (cleanHex.isNotEmpty() && cleanHex.length >= 2) {
             try {
                 val validHex = if (cleanHex.length % 2 != 0) cleanHex.substring(0, cleanHex.length - 1) else cleanHex
-                val inputBytes = hexStringToByteArray(validHex)
+                // B42-F12: 进入转换前强校验——奇数长度先截断，再要求剩余字符全部属于
+                // [0-9A-F]（cleanHex 已 uppercase）。hexStringToByteArray 对非 hex 字符
+                // 从不抛异常（Character.digit 返回 -1 会被静默折算成垃圾字节，如
+                // 'NF'→02 01 06 02 FF FF、'中文'→02 01 06 02 FF EF），下方 catch 永不
+                // 触发，故校验失败时不得调用它：rawPayload 保持 null，落到本函数末尾的
+                // defaultIBeacon 兜底，而非产出畸形广播字节。
+                if (validHex.all { it in '0'..'9' || it in 'A'..'F' }) {
+                    val inputBytes = hexStringToByteArray(validHex)
 
-                if (isValidAdStructure(inputBytes)) {
-                    // 格式 1: 完整的标准 TLV 结构广播包（例如从系统/抓包工具导出的 0201061AFF...）
-                    rawPayload = inputBytes
-                } else if (validHex.startsWith("1AFF4C00") || validHex.startsWith("1EFF4C00")) {
-                    // 格式 2: 带有长度的厂商数据段，前面缺少 020106 Flags
-                    val flags = byteArrayOf(0x02, 0x01, 0x06)
-                    rawPayload = flags + inputBytes
-                } else if (validHex.startsWith("FF4C00") || validHex.startsWith("FF")) {
-                    // 格式 3: 带有 Type(0xFF) 但缺少 Length 的厂商数据段
-                    val flags = byteArrayOf(0x02, 0x01, 0x06)
-                    val lenByte = byteArrayOf(inputBytes.size.toByte())
-                    rawPayload = flags + lenByte + inputBytes
-                } else if (validHex.startsWith("4C000215") || validHex.startsWith("004C0215") || validHex.startsWith("4C00")) {
-                    // 格式 4: 纯 Apple iBeacon 厂商数据段（从 nRF Connect 等工具复制的 Manufacturer Data）
-                    val flags = byteArrayOf(0x02, 0x01, 0x06)
-                    val mfrHeader = byteArrayOf((inputBytes.size + 1).toByte(), 0xFF.toByte())
-                    rawPayload = flags + mfrHeader + inputBytes
-                } else if (validHex.startsWith("0215") && validHex.length >= 46) {
-                    // 格式 5: 缺少 Apple 厂商 ID 的 iBeacon 数据（0215 + UUID + Major + Minor + TxPower）
-                    val flags = byteArrayOf(0x02, 0x01, 0x06)
-                    val mfrHeader = byteArrayOf(0x1A, 0xFF.toByte(), 0x4C, 0x00)
-                    rawPayload = flags + mfrHeader + inputBytes
-                } else if (validHex.length == 32) {
-                    // 格式 6: 纯 16 字节 UUID
-                    val flags = byteArrayOf(0x02, 0x01, 0x06)
-                    val mfrData = byteArrayOf(
-                        0x1A, 0xFF.toByte(), 0x4C, 0x00, 0x02, 0x15
-                    ) + inputBytes + byteArrayOf(0x00, 0x01, 0x00, 0x01, 0xC5.toByte())
-                    rawPayload = flags + mfrData
-                } else {
-                    // 格式 7: 其他厂商自定义数据段，自动封装 Flags + 0xFF 结构
-                    val flags = byteArrayOf(0x02, 0x01, 0x06)
-                    val mfrHeader = byteArrayOf((inputBytes.size + 1).toByte(), 0xFF.toByte())
-                    rawPayload = flags + mfrHeader + inputBytes
+                    if (isValidAdStructure(inputBytes)) {
+                        // 格式 1: 完整的标准 TLV 结构广播包（例如从系统/抓包工具导出的 0201061AFF...）
+                        rawPayload = inputBytes
+                    } else if (validHex.startsWith("1AFF4C00") || validHex.startsWith("1EFF4C00")) {
+                        // 格式 2: 带有长度的厂商数据段，前面缺少 020106 Flags
+                        val flags = byteArrayOf(0x02, 0x01, 0x06)
+                        rawPayload = flags + inputBytes
+                    } else if (validHex.startsWith("FF4C00") || validHex.startsWith("FF")) {
+                        // 格式 3: 带有 Type(0xFF) 但缺少 Length 的厂商数据段
+                        val flags = byteArrayOf(0x02, 0x01, 0x06)
+                        val lenByte = byteArrayOf(inputBytes.size.toByte())
+                        rawPayload = flags + lenByte + inputBytes
+                    } else if (validHex.startsWith("4C000215") || validHex.startsWith("004C0215") || validHex.startsWith("4C00")) {
+                        // 格式 4: 纯 Apple iBeacon 厂商数据段（从 nRF Connect 等工具复制的 Manufacturer Data）
+                        val flags = byteArrayOf(0x02, 0x01, 0x06)
+                        val mfrHeader = byteArrayOf((inputBytes.size + 1).toByte(), 0xFF.toByte())
+                        rawPayload = flags + mfrHeader + inputBytes
+                    } else if (validHex.startsWith("0215") && validHex.length >= 46) {
+                        // 格式 5: 缺少 Apple 厂商 ID 的 iBeacon 数据（0215 + UUID + Major + Minor + TxPower）
+                        val flags = byteArrayOf(0x02, 0x01, 0x06)
+                        val mfrHeader = byteArrayOf(0x1A, 0xFF.toByte(), 0x4C, 0x00)
+                        rawPayload = flags + mfrHeader + inputBytes
+                    } else if (validHex.length == 32) {
+                        // 格式 6: 纯 16 字节 UUID
+                        val flags = byteArrayOf(0x02, 0x01, 0x06)
+                        val mfrData = byteArrayOf(
+                            0x1A, 0xFF.toByte(), 0x4C, 0x00, 0x02, 0x15
+                        ) + inputBytes + byteArrayOf(0x00, 0x01, 0x00, 0x01, 0xC5.toByte())
+                        rawPayload = flags + mfrData
+                    } else {
+                        // 格式 7: 其他厂商自定义数据段，自动封装 Flags + 0xFF 结构
+                        val flags = byteArrayOf(0x02, 0x01, 0x06)
+                        val mfrHeader = byteArrayOf((inputBytes.size + 1).toByte(), 0xFF.toByte())
+                        rawPayload = flags + mfrHeader + inputBytes
+                    }
                 }
             } catch (_: Throwable) {}
         }

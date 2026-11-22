@@ -173,6 +173,72 @@ internal fun LocationHooker.hookSystemWifiService(classLoader: ClassLoader) {
     }
 }
 
+// =========================================================================
+// 0. 伪造 ScanResult 兼容字段公共函数（原主路径 getScanResults 内
+//    wifiSsid/informationElements/radioChainInfos 初始化内联块的提取）
+//    四条伪造路径统一入口：本文件 getScanResults/getSingleScanResults 已接入，
+//    兄弟路径 WifiScanResultHooker/WifiStateHooker 的伪造块复用同一实现。
+// =========================================================================
+
+/**
+ * 统一初始化伪造 ScanResult 的三个兼容字段：
+ *  - wifiSsid：Android 10+ (API 29+) 高德/微信等 SDK 经 getWifiSsid() 读 UTF-8 bytes
+ *    而不是 SSID 字符串，须补 WifiSsid.fromBytes 对象。WifiSsid#fromBytes 标记
+ *    API 33（lint NewApi）：经 XposedHelpers 字符串反射调用绕过编译期引用，
+ *    API<33 设备上字段写入失败静默跳过。
+ *  - informationElements / radioChainInfos：适配 ColorOS / OxygenOS / HyperOS——
+ *    系统服务中的统计上报组件读 null 数组抛 NPE，必须补空数组。注意 AOSP 声明为
+ *    InformationElement[]/RadioChainInfo[]，须 ReflectArray.newInstance 建数组，
+ *    直接写 ArrayList 会被 Field.set 拒绝（IllegalArgumentException）。
+ *
+ * 返回 IE/RCI 数组是否均成功写入（wifiSsid 属兼容增强，不计入返回值）；false 时
+ * 调用方应如实降级记录，不得在字段缺 null 的情况下打 "intercepted" 成功日志。
+ */
+internal fun initScanResultCompatFields(
+    fakeScanResult: Any,
+    finalSsid: String,
+    classLoader: ClassLoader
+): Boolean {
+    // 适配 Android 10+ (API 29+): 设置 wifiSsid 对象，防止高德/微信等 SDK 读不到 SSID
+    try {
+        val wifiSsidClass = XposedHelpers.findClassIfExists("android.net.wifi.WifiSsid", classLoader)
+        if (wifiSsidClass != null) {
+            val wifiSsidObj = XposedHelpers.callStaticMethod(
+                wifiSsidClass,
+                "fromBytes",
+                finalSsid.toByteArray(Charsets.UTF_8)
+            )
+            if (wifiSsidObj != null) {
+                try { XposedHelpers.setObjectField(fakeScanResult, "wifiSsid", wifiSsidObj) } catch (_: Throwable) {}
+            }
+        }
+    } catch (_: Throwable) {}
+
+    var ieApplied = false
+    // 适配 ColorOS / OxygenOS / HyperOS: 必须初始化 informationElements，
+    // 否则系统服务中的统计上报组件抛出 NPE
+    try {
+        val ieClass = XposedHelpers.findClassIfExists("android.net.wifi.ScanResult\$InformationElement", classLoader)
+        if (ieClass != null) {
+            val emptyIeArray = ReflectArray.newInstance(ieClass, 0)
+            XposedHelpers.setObjectField(fakeScanResult, "informationElements", emptyIeArray)
+            ieApplied = true
+        }
+    } catch (_: Throwable) {}
+
+    var rciApplied = false
+    try {
+        val rciClass = XposedHelpers.findClassIfExists("android.net.wifi.ScanResult\$RadioChainInfo", classLoader)
+        if (rciClass != null) {
+            val emptyRciArray = ReflectArray.newInstance(rciClass, 0)
+            XposedHelpers.setObjectField(fakeScanResult, "radioChainInfos", emptyRciArray)
+            rciApplied = true
+        }
+    } catch (_: Throwable) {}
+
+    return ieApplied && rciApplied
+}
+
 internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLoader: ClassLoader) {
     if (hookedCallbackClasses.putIfAbsent(wifiServiceClass, true) != null) {
         return
@@ -246,38 +312,9 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                         wifi.optString("capabilities", realCapabilities[rng.nextInt(realCapabilities.size)])
                     )
 
-                    // 适配 Android 10+ (API 29+): 设置 wifiSsid 对象，防止高德/微信等 SDK 读不到 SSID
-                    try {
-                        val wifiSsidClass = XposedHelpers.findClassIfExists("android.net.wifi.WifiSsid", classLoader)
-                        if (wifiSsidClass != null) {
-                            val wifiSsidObj = XposedHelpers.callStaticMethod(
-                                wifiSsidClass,
-                                "fromBytes",
-                                finalSsid.toByteArray(Charsets.UTF_8)
-                            )
-                            if (wifiSsidObj != null) {
-                                try { XposedHelpers.setObjectField(fakeScanResult, "wifiSsid", wifiSsidObj) } catch (_: Throwable) {}
-                            }
-                        }
-                    } catch (_: Throwable) {}
-
-                    // 适配 ColorOS / OxygenOS / HyperOS: 必须初始化 informationElements 和 radioChainInfos，
-                    // 否则系统服务中的统计上报组件抛出 NPE
-                    try {
-                        val ieClass = XposedHelpers.findClassIfExists("android.net.wifi.ScanResult\$InformationElement", classLoader)
-                        if (ieClass != null) {
-                            val emptyIeArray = ReflectArray.newInstance(ieClass, 0)
-                            XposedHelpers.setObjectField(fakeScanResult, "informationElements", emptyIeArray)
-                        }
-                    } catch (_: Throwable) {}
-
-                    try {
-                        val rciClass = XposedHelpers.findClassIfExists("android.net.wifi.ScanResult\$RadioChainInfo", classLoader)
-                        if (rciClass != null) {
-                            val emptyRciArray = ReflectArray.newInstance(rciClass, 0)
-                            XposedHelpers.setObjectField(fakeScanResult, "radioChainInfos", emptyRciArray)
-                        }
-                    } catch (_: Throwable) {}
+                    // wifiSsid / informationElements / radioChainInfos 兼容字段初始化
+                    // 已提取为公共函数 initScanResultCompatFields（四条伪造路径统一实现）
+                    initScanResultCompatFields(fakeScanResult, finalSsid, classLoader)
 
                     try {
                         val offsetNanos = (rng.nextInt(200_000) * 1000L)
@@ -304,18 +341,21 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                     }
                 }
 
-                // 若没有采集或设置 Wi-Fi 列表，按坐标 Hash 稳定生成 5 个虚拟热点兜底
+                // 若没有采集或设置 Wi-Fi 列表，按坐标 Hash + 进程随机盐生成 5 个虚拟热点兜底
+                //（B43-F1：纯坐标种子零熵指纹，同一坐标跨设备/跨用户完全相同）
                 if (fakeList.isEmpty()) {
                     val lat = config.optDouble("lat", 0.0)
                     val lng = config.optDouble("lng", 0.0)
-                    val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
+                    val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong()) xor rng.nextLong()
                     val random = Random(seed)
                     for (i in 0 until 5) {
                         val fakeWifi = JSONObject()
                         fakeWifi.put("ssid", "WIFI_${random.nextInt(9000) + 1000}")
+                        // BSSID 首字节本地管理位（B43-F1）：(b0 and 0xFE) or 0x02
+                        val b0 = (random.nextInt(256) and 0xFE) or 0x02
                         val bssid = String.format(
                             "%02x:%02x:%02x:%02x:%02x:%02x",
-                            random.nextInt(256), random.nextInt(256), random.nextInt(256),
+                            b0, random.nextInt(256), random.nextInt(256),
                             random.nextInt(256), random.nextInt(256), random.nextInt(256)
                         )
                         fakeWifi.put("bssid", bssid)
@@ -428,9 +468,10 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                 networkIdVal = connectedWifi.optInt("networkId", 1)
             } else {
                 // 目标应用处于连入状态但用户未配置虚拟连入热点：坚决不能将用户家里的真实 BSSID 泄露给目标应用！
+                // 种子加进程级随机盐（B43-F1）：纯坐标种子在同一坐标下跨扫描/跨设备完全相同（零熵指纹）
                 val lat = config.optDouble("lat", 0.0)
                 val lng = config.optDouble("lng", 0.0)
-                val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
+                val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong()) xor Random().nextLong()
                 val random = Random(seed)
                 bssidVal = String.format(
                     "02:%02x:%02x:%02x:%02x:%02x",
@@ -541,22 +582,76 @@ internal fun LocationHooker.installWifiHooks(wifiServiceClass: Class<*>, classLo
                     val rng = Random()
                     val lat = config.optDouble("lat", 0.0)
                     val lng = config.optDouble("lng", 0.0)
-                    val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
+                    // 种子加进程级随机盐（B43-F1，与 WifiScanResultHooker 同款）：纯坐标种子在同一
+                    // 伪造坐标下跨扫描/跨设备/跨用户生成完全相同的 SSID/BSSID 序列，零熵指纹
+                    val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong()) xor rng.nextLong()
                     val random = Random(seed)
+                    // IE 数组类每轮查找一次，用于在公共函数补的空数组里放入一个
+                    // id=0、bytes=SSID 的 IE 元素（RCI 查找在公共函数内完成）
+                    val ieClass = XposedHelpers.findClassIfExists("android.net.wifi.ScanResult\$InformationElement", classLoader)
                     for (i in 0 until 5) {
                         val fakeScanResult = XposedHelpers.newInstance(scanResultClass)
-                        XposedHelpers.setObjectField(fakeScanResult, "SSID", "WIFI_${random.nextInt(9000) + 1000}")
+                        val ssidText = "WIFI_${random.nextInt(9000) + 1000}"
+                        XposedHelpers.setObjectField(fakeScanResult, "SSID", ssidText)
+                        // UTF-8 SSID bytes 字段（B41-F3/B43-X1）：API 33+ 的 getWifiSsid() 读 bytes
+                        // 而不是 SSID 字符串。WifiSsid#fromBytes 需要 API 33（lint NewApi）：反射
+                        // 调用绕过编译期引用，API<33 设备上字段写入失败静默跳过（catch Throwable）
+                        try {
+                            val wifiSsid = Class.forName("android.net.wifi.WifiSsid")
+                                .getDeclaredMethod("fromBytes", ByteArray::class.java)
+                                .invoke(null, ssidText.toByteArray(Charsets.UTF_8))
+                            XposedHelpers.setObjectField(fakeScanResult, "wifiSsid", wifiSsid)
+                        } catch (_: Throwable) {}
+                        // BSSID 首字节强制本地管理位 (b0 and 0xFE) or 0x02（B43-F1）：随机 MAC 不再是
+                        // 全局组播/厂商 OUI 形态；与主路径/WifiStateHooker 同口径
+                        val b0 = (random.nextInt(256) and 0xFE) or 0x02
                         val bssid = String.format(
                             "%02x:%02x:%02x:%02x:%02x:%02x",
-                            random.nextInt(256), random.nextInt(256), random.nextInt(256),
+                            b0, random.nextInt(256), random.nextInt(256),
                             random.nextInt(256), random.nextInt(256), random.nextInt(256)
                         )
                         XposedHelpers.setObjectField(fakeScanResult, "BSSID", bssid)
                         XposedHelpers.setObjectField(fakeScanResult, "capabilities", "[WPA2-PSK-CCMP][ESS]")
                         XposedHelpers.setIntField(fakeScanResult, "level", -40 - random.nextInt(50))
-                        XposedHelpers.setIntField(fakeScanResult, "frequency", if (random.nextBoolean()) 2412 else 5180)
-                        XposedHelpers.setLongField(fakeScanResult, "timestamp", baseTimestamp - (rng.nextInt(500) * 1000L))
+                        val freq = if (random.nextBoolean()) 2412 else 5180
+                        XposedHelpers.setIntField(fakeScanResult, "frequency", freq)
+                        // wifiSsid + IE/RCI 补齐走公共函数 initScanResultCompatFields：
+                        // IE 放一个 id=0、bytes=SSID 的元素（B41-F3/B43-X1：空列表在部分
+                        // 定位 SDK 是"扫描记录损坏"信号），函数本体先建空数组，此处再补元素；
+                        // 任一数组写入失败时 iesFilled/rciFilled 保持 false，如实降级记录
+                        val compatFilled = initScanResultCompatFields(fakeScanResult, ssidText, classLoader)
+                        var iesFilled = compatFilled
+                        if (ieClass != null) {
+                            try {
+                                val ieArray = try {
+                                    XposedHelpers.getObjectField(fakeScanResult, "informationElements")
+                                } catch (_: Throwable) { null }
+                                if (ieArray != null && ReflectArray.getLength(ieArray) > 0) {
+                                    iesFilled = true
+                                } else {
+                                    val fresh = ReflectArray.newInstance(ieClass, 1)
+                                    val ie = XposedHelpers.newInstance(ieClass)
+                                    var ieFilled = false
+                                    try { XposedHelpers.setIntField(ie, "id", 0); ieFilled = true } catch (_: Throwable) {}
+                                    try { XposedHelpers.setObjectField(ie, "bytes", ssidText.toByteArray(Charsets.UTF_8)); ieFilled = true } catch (_: Throwable) {}
+                                    ReflectArray.set(fresh, 0, ie)
+                                    XposedHelpers.setObjectField(fakeScanResult, "informationElements", fresh)
+                                    iesFilled = ieFilled
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                        // radioChainInfos 空数组已由公共函数补齐；写入失败时如实降级记录（B41-F3）
+                        var rciFilled = compatFilled
+                        // ScanResult.timestamp 单位是微秒：baseTimestamp 是纳秒，整条换算 /1000
+                        //（B41-F2/B43-X2，与主路径 getScanResults 及 WifiScanResultHooker/
+                        // WifiStateHooker 兄弟路径同口径）
+                        XposedHelpers.setLongField(fakeScanResult, "timestamp", (baseTimestamp - (rng.nextInt(500) * 1000L)) / 1000L)
                         fakeList.add(fakeScanResult)
+                        if (!iesFilled || !rciFilled) {
+                            // IE/RCI 写入失败时如实降级记录：不再在明知字段为 null 的情况下
+                            // 打 "intercepted" 成功日志掩盖失效（B41-F3 复审）
+                            logWifi("[SysWifi] getSingleScanResults fallback: IE filled=$iesFilled RCI filled=$rciFilled (classes null or field write rejected)")
+                        }
                     }
                     logWifi("[SysWifi] WifiScanningServiceImpl.getSingleScanResults intercepted for ${explicitPkg ?: "caller"}")
                     return@hookAllMethods fakeList
@@ -710,9 +805,10 @@ private fun LocationHooker.sanitizeSingleNetworkCapabilities(
         levelVal = connectedWifi.optInt("level", -65)
         networkIdVal = connectedWifi.optInt("networkId", 1)
     } else {
+        // 种子加进程级随机盐（B43-F1）：纯坐标种子在同一坐标下跨设备/跨用户完全相同（零熵指纹）
         val lat = config.optDouble("lat", 0.0)
         val lng = config.optDouble("lng", 0.0)
-        val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
+        val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong()) xor Random().nextLong()
         val random = Random(seed)
         bssidVal = String.format(
             "02:%02x:%02x:%02x:%02x:%02x",

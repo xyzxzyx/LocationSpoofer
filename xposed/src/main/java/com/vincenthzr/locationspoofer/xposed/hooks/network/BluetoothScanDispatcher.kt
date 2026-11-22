@@ -19,7 +19,9 @@ package com.vincenthzr.locationspoofer.xposed.hooks.network
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.vincenthzr.locationspoofer.APP_PACKAGE_NAME
 import com.vincenthzr.locationspoofer.xposed.LocationHooker
+import com.vincenthzr.locationspoofer.xposed.hooks.SystemHookUtils
 import com.vincenthzr.locationspoofer.xposed.utils.*
 import org.json.JSONObject
 import kotlin.random.Random
@@ -50,24 +52,21 @@ internal fun LocationHooker.hookBluetoothLE(
                 XposedHelpers.hookAllMethods(leScannerClass, scanName) { chain, method ->
                     XposedBridge.log("[LocationSpoofer] 捕获到 BluetoothLeScanner.$scanName: args=${chain.args.map { it?.javaClass?.simpleName }}")
                     val config = readConfig()
-                    if (config == null || !config.optBoolean("active", false) || !config.optBoolean("mock_bluetooth", true)) {
-                        XposedBridge.log("[LocationSpoofer] BluetoothLeScanner.$scanName 放行原生系统 (active/mock_bt 为 false)")
+                    // 调用方门控（B41-F1）：与系统侧 SystemHookUtils.isTargetCaller 同口径——
+                    // 本软件自身进程（采集蓝牙）、显式包名/uid 命中自排除与豁免名单的调用方、
+                    // 以及不在白名单/全局模式的 App，全部放行原生扫描，恢复其真实 BLE 功能
+                    if (!isSpoofableBleCaller(config)) {
                         return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                     }
+                    // 先按 ScanCallback 精确匹配；未命中（如 PendingIntent 重载被双重过滤）时
+                    // chain.proceed 放行原生扫描，不再 return null 吞掉（B41-F8）
                     val callback = chain.args.firstOrNull { isScanCallback(it) }
-                        ?: chain.args.lastOrNull {
-                            it != null && it !is List<*> && it !is Collection<*> &&
-                                    !it.javaClass.name.contains("ScanFilter") &&
-                                    !it.javaClass.name.contains("ScanSettings") &&
-                                    !it.javaClass.name.contains("PendingIntent") &&
-                                    !it.javaClass.name.contains("WorkSource")
-                        }
-                    if (callback != null) {
-                        XposedBridge.log("[LocationSpoofer] 成功拦截 $scanName, 目标回调=${callback.javaClass.name}, 启动心跳分发")
-                        startBleTimer(callback, classLoader)
-                    } else {
-                        XposedBridge.log("[LocationSpoofer] $scanName 未找到匹配的 ScanCallback, args=${chain.args.map { it?.javaClass?.name }}")
+                    if (callback == null) {
+                        XposedBridge.log("[LocationSpoofer] $scanName 未找到匹配的 ScanCallback, 放行原生扫描 args=${chain.args.map { it?.javaClass?.name }}")
+                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                     }
+                    XposedBridge.log("[LocationSpoofer] 成功拦截 $scanName, 目标回调=${callback.javaClass.name}, 启动心跳分发")
+                    startBleTimer(callback, classLoader)
                     if (method is java.lang.reflect.Method && method.returnType == Int::class.javaPrimitiveType) {
                         return@hookAllMethods 0
                     }
@@ -102,7 +101,8 @@ internal fun LocationHooker.hookBluetoothLE(
             XposedHelpers.hookAllMethods(bluetoothAdapterClass, "startLeScan") { chain, _ ->
                 XposedBridge.log("[LocationSpoofer] 捕获到 BluetoothAdapter.startLeScan: args=${chain.args.map { it?.javaClass?.simpleName }}")
                 val config = readConfig()
-                if (config == null || !config.optBoolean("active", false) || !config.optBoolean("mock_bluetooth", true)) {
+                // 调用方门控（B41-F1）：与 startScan 分支同一口径，见 isSpoofableBleCaller
+                if (!isSpoofableBleCaller(config)) {
                     return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 }
                 val callback = chain.args.firstOrNull { isLeScanCallback(it) }
@@ -731,10 +731,44 @@ internal fun LocationHooker.deliverBleScanResults(config: JSONObject, callback: 
     }
 
 // 启动周期性定时广播模拟真实信标心跳 (约每 200ms 发送一次)
+/** bleScanTimers 的专用锁：remove-cancel-put 序列原子化（B41-F9），热重载 cancel/clear 同锁 */
+private val bleTimerLock = Any()
+
+/**
+ * BLE 扫描 Hook 的调用方门控（B41-F1）：
+ * - 本软件自身进程（采集蓝牙）绝不伪造，放行原生扫描；
+ * - 显式包名/uid 命中 SystemHookUtils.isTargetCaller 的自排除与豁免名单，同样放行；
+ * - 白名单外 App 与全局模式外的调用方一律放行，只对名单内目标启动伪造心跳。
+ * 口径与系统侧 SystemHookUtils.isTargetCaller 完全一致。
+ */
+internal fun LocationHooker.isSpoofableBleCaller(config: JSONObject?): Boolean {
+    if (config == null || !config.optBoolean("active", false) || !config.optBoolean("mock_bluetooth", true)) {
+        return false
+    }
+    val basePkg = currentPackageName.substringBefore(":")
+    if (basePkg == APP_PACKAGE_NAME) return false
+    return SystemHookUtils.isTargetCaller(null, null, config)
+}
+
+/**
+ * 热重载时以与 dispatcher 一致的锁语义取消并清空全部 BLE 定时器（B41-F9）。
+ * 必须持 [bleTimerLock] 执行 remove-cancel-clear，防止与 startBleTimer/startOldLeScanTimer
+ * 的 remove→cancel→put 序列交错；重复 cancel 由 Timer 自身吞掉（IllegalStateException）。
+ */
+internal fun LocationHooker.clearBleTimersForReload() {
+    synchronized(bleTimerLock) {
+        bleScanTimers.values.forEach { runCatching { it.cancel() } }
+        bleScanTimers.clear()
+    }
+}
+
 internal fun LocationHooker.startBleTimer(callback: Any, cl: ClassLoader) {
-        bleScanTimers.remove(callback)?.cancel()
-        val timer = java.util.Timer("LocationSpoofer-BleTimer", true)
-        bleScanTimers[callback] = timer
+        val timer: java.util.Timer
+        synchronized(bleTimerLock) {
+            bleScanTimers.remove(callback)?.cancel()
+            timer = java.util.Timer("LocationSpoofer-BleTimer", true)
+            bleScanTimers[callback] = timer
+        }
 
         // 立即执行第一次
         val config = readConfig()
@@ -742,21 +776,28 @@ internal fun LocationHooker.startBleTimer(callback: Any, cl: ClassLoader) {
             deliverBleScanResults(config, callback, cl)
         }
 
-        timer.schedule(object : java.util.TimerTask() {
-            override fun run() {
-                val cfg = readConfig()
-                if (cfg == null || !cfg.optBoolean("active", false) || !cfg.optBoolean("mock_bluetooth", true)) {
-                    cancel()
-                    bleScanTimers.remove(callback)
-                    return
+        // schedule 不持 bleTimerLock：任务体内会再次抢同一把锁（remove-self），持锁入队会造成
+        // 锁顺序倒挂。热重载若在 put 与 schedule 之间 cancel 了本定时器，schedule 抛出的
+        // IllegalStateException 不能透传给目标 App 的 startScan，这里吞掉即可（B41-F9）
+        runCatching {
+            timer.schedule(object : java.util.TimerTask() {
+                override fun run() {
+                    val cfg = readConfig()
+                    if (cfg == null || !cfg.optBoolean("active", false) || !cfg.optBoolean("mock_bluetooth", true)) {
+                        cancel()
+                        synchronized(bleTimerLock) { bleScanTimers.remove(callback) }
+                        return
+                    }
+                    deliverBleScanResults(cfg, callback, cl)
                 }
-                deliverBleScanResults(cfg, callback, cl)
-            }
-        }, 200L, 200L)
+            }, 200L, 200L)
+        }
     }
 
 internal fun LocationHooker.stopBleTimer(callback: Any) {
-        bleScanTimers.remove(callback)?.cancel()
+        synchronized(bleTimerLock) {
+            bleScanTimers.remove(callback)?.cancel()
+        }
     }
 
 internal fun LocationHooker.deliverOldLeScanResults(config: JSONObject, callback: Any, cl: ClassLoader) {
@@ -788,24 +829,30 @@ internal fun LocationHooker.deliverOldLeScanResults(config: JSONObject, callback
     }
 
 internal fun LocationHooker.startOldLeScanTimer(callback: Any, cl: ClassLoader) {
-        bleScanTimers.remove(callback)?.cancel()
-        val timer = java.util.Timer("LocationSpoofer-OldBleTimer", true)
-        bleScanTimers[callback] = timer
+        val timer: java.util.Timer
+        synchronized(bleTimerLock) {
+            bleScanTimers.remove(callback)?.cancel()
+            timer = java.util.Timer("LocationSpoofer-OldBleTimer", true)
+            bleScanTimers[callback] = timer
+        }
 
         val config = readConfig()
         if (config != null && config.optBoolean("active", false) && config.optBoolean("mock_bluetooth", true)) {
             deliverOldLeScanResults(config, callback, cl)
         }
 
-        timer.schedule(object : java.util.TimerTask() {
-            override fun run() {
-                val cfg = readConfig()
-                if (cfg == null || !cfg.optBoolean("active", false) || !cfg.optBoolean("mock_bluetooth", true)) {
-                    cancel()
-                    bleScanTimers.remove(callback)
-                    return
+        // 与 startBleTimer 相同：schedule 不持锁，热重载竞态 cancel 的 IllegalStateException 不外泄
+        runCatching {
+            timer.schedule(object : java.util.TimerTask() {
+                override fun run() {
+                    val cfg = readConfig()
+                    if (cfg == null || !cfg.optBoolean("active", false) || !cfg.optBoolean("mock_bluetooth", true)) {
+                        cancel()
+                        synchronized(bleTimerLock) { bleScanTimers.remove(callback) }
+                        return
+                    }
+                    deliverOldLeScanResults(cfg, callback, cl)
                 }
-                deliverOldLeScanResults(cfg, callback, cl)
-            }
-        }, 200L, 200L)
+            }, 200L, 200L)
+        }
     }

@@ -94,7 +94,63 @@ internal fun LocationHooker.hookWifiState(
             if (!config.optBoolean("mock_wifi", true)) {
                 return@hookMethod chain.proceed(chain.args.toTypedArray())
             }
-            return@hookMethod java.util.ArrayList<Any>()
+            // B43-F2：mock 模式下不再恒返回空列表——同族 hook
+            //（WifiScanResultHooker/WifiConnectionInfoHooker/ConnectivityHooker）伪造出
+            // isConnected=true + 假扫描列表 + CONNECTED/TYPE_WIFI 的已连接环境，"零配置 +
+            // 已连接"自相矛盾是可检测的反检测特征。按 connectedWifi 合成至少一条与伪造
+            // 连接一致（SSID/security/networkId）的 WifiConfiguration；合成失败或
+            // wifi_json 无有效连接数据时透传真实已配置网络列表
+            try {
+                val wifiObj = config.optJSONObject("wifi_json")
+                val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
+                val connectedWifi =
+                    if (isConnected) wifiObj!!.optJSONObject("connectedWifi") else null
+                if (connectedWifi != null) {
+                    val ssidVal = connectedWifi.optString("ssid", "")
+                    val finalSsid =
+                        if (ssidVal.isEmpty() || ssidVal == "<unknown ssid>") {
+                            val bssidVal = connectedWifi.optString("bssid", "")
+                            "WIFI_${bssidVal.takeLast(5).replace(":", "")}"
+                        } else {
+                            ssidVal
+                        }
+                    val cfgClass = XposedHelpers.findClass(
+                        "android.net.wifi.WifiConfiguration",
+                        classLoader
+                    )
+                    val cfg = XposedHelpers.newInstance(cfgClass)
+                    XposedHelpers.setObjectField(cfg, "SSID", "\"$finalSsid\"")
+                    // security 取扫描同款 capabilities（WifiScanResultHooker 的 fallback
+                    // 同口径）：含 EAP 用 EAP，含 SAE/WPA 用 WPA2 变体，开放网络用
+                    // " enhanced-open"（AOSP securityParamsToString 对 NONE 的写法）；
+                    // 写失败保持 WifiConfiguration 默认 NONE
+                    val caps = connectedWifi.optString("capabilities", "[WPA2-PSK-CCMP][ESS]")
+                    val security = when {
+                        caps.contains("EAP") && !caps.contains("PSK") && !caps.contains("SAE") -> "EAP"
+                        caps.contains("SAE") -> "SAE"
+                        caps.contains("WPA2") || caps.contains("WPA") || caps.contains("RSN") -> "WPA2"
+                        else -> " enhanced-open"
+                    }
+                    try {
+                        XposedHelpers.setObjectField(cfg, "securityParams", security)
+                    } catch (e: Throwable) {
+                    }
+                    val networkId = connectedWifi.optInt("networkId", 1)
+                    try {
+                        XposedHelpers.setIntField(cfg, "networkId", networkId)
+                    } catch (e: Throwable) {
+                    }
+                    try {
+                        XposedHelpers.setIntField(cfg, "status", 0) // Status.CURRENT
+                    } catch (e: Throwable) {
+                    }
+                    return@hookMethod java.util.ArrayList(listOf(cfg))
+                }
+            } catch (e: Throwable) {
+                // 合成失败兜底透传，不留"零配置"特征
+                XposedBridge.log("[LocationSpoofer] getConfiguredNetworks mock 合成失败: $e")
+            }
+            return@hookMethod chain.proceed(chain.args.toTypedArray())
         }
     } catch (e: Throwable) {
         XposedBridge.log(e)
@@ -163,6 +219,29 @@ internal fun LocationHooker.hookWifiState(
                 return@hookMethod chain.proceed(chain.args.toTypedArray())
             }
             val mockWifi = config.optBoolean("mock_wifi", true)
+            // B43-F3：getExtraInfo 对进程内所有 NetworkInfo 实例统一生效，而
+            // getAllNetworkInfo()/getNetworkInfo(Network) 两个重载全模块未 hook——经其拿到
+            // 的真实 TYPE_MOBILE 实例会被无条件改写（有 connectedWifi 时蜂窝真实 APN 被换成
+            // 假 SSID，否则 extraInfo 被置 null），按 extraInfo 判网/取 APN 的 SDK 得到与
+            // 真实网络类型不一致的状态。伪造值只允许作用于 TYPE_WIFI 实例：
+            // 优先调公开方法 getType()，失败再读 mNetworkType 字段（AOSP oreo 与
+            // LineageOS 20/22 均为 private int mNetworkType；本模块 ConnectivityHooker.kt
+            // 的 mNetworkType 写点同名字段）。类型读取失败一律 chain.proceed 兜底透传
+            val thisObject = chain.thisObject ?: return@hookMethod chain.proceed(chain.args.toTypedArray())
+            val networkType = try {
+                XposedHelpers.callMethod(thisObject, "getType") as? Int
+                    ?: XposedHelpers.getIntField(thisObject, "mNetworkType")
+            } catch (e: Throwable) {
+                try {
+                    XposedHelpers.getIntField(thisObject, "mNetworkType")
+                } catch (e2: Throwable) {
+                    -1
+                }
+            }
+            // ConnectivityManager.TYPE_WIFI == 1；-1 表示类型未知，不伪造
+            if (networkType != 1) {
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
+            }
             val wifiObj = if (mockWifi) config.optJSONObject("wifi_json") else null
             val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
             val connectedWifi =
@@ -210,10 +289,34 @@ internal fun LocationHooker.hookWifiState(
                         )
                     ) return@hookAllMethods chain.proceed(chain.args.toTypedArray())
 
-                    val listener = chain.args.lastOrNull() ?: return@hookAllMethods null
+                    // B43-F4：不取 lastOrNull 当 listener——startScan 存在尾参为 WorkSource
+                    // 的公开重载 startScan(ScanSettings, ScanListener, WorkSource)（AOSP
+                    // API26-31 均有），尾参不是 ScanListener 时对它回调 onResults 必抛
+                    // NoSuchMethodException，被 catch 吞掉后 return null 会抑制真实扫描且真实
+                    // listener 收不到任何回调、调用方只能等超时；尾参为 null 时同样误抑制。
+                    // 改为遍历实参、按运行期反射加载的 WifiScanner$ScanListener 接口选取
+                    // 实现了该接口的实参（WifiScanner 是 @SystemApi，公共 android.jar 不含
+                    // 该类，编译期不可直接引用）；找不到 listener 或接口加载失败时透传真实扫描
+                    val scanListenerInterface = try {
+                        XposedHelpers.findClass(
+                            "android.net.wifi.WifiScanner\$ScanListener",
+                            classLoader
+                        )
+                    } catch (e: Throwable) {
+                        null
+                    }
+                    if (scanListenerInterface == null) {
+                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                    }
+                    val listener = chain.args.firstOrNull { arg ->
+                        arg != null && scanListenerInterface.isInstance(arg)
+                    } ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                     val mockWifi = config.optBoolean("mock_wifi", true)
                     val wifiObj = if (mockWifi) config.optJSONObject("wifi_json") else null
                     if (mockWifi) {
+                        // delivered 持有伪造成功的 ScanData[]；保持 null 即伪造失败，
+                        // 统一落到 catch 后的 chain.proceed 透传真实扫描（B43-F4）
+                        var delivered: Any? = null
                         try {
                             val scanResultClass = XposedHelpers.findClass(
                                 "android.net.wifi.ScanResult",
@@ -246,28 +349,12 @@ internal fun LocationHooker.hookWifiState(
                                     "capabilities",
                                     wifi.optString("capabilities", "[WPA2-PSK-CCMP][ESS]")
                                 )
-                                try {
-                                    val ieClass = XposedHelpers.findClassIfExists(
-                                        "android.net.wifi.ScanResult\$InformationElement",
-                                        classLoader
-                                    )
-                                    if (ieClass != null) {
-                                        val emptyIeArray = ReflectArray.newInstance(ieClass, 0)
-                                        XposedHelpers.setObjectField(fakeScanResult, "informationElements", emptyIeArray)
-                                    }
-                                } catch (e: Throwable) {
-                                }
-                                try {
-                                    val rciClass = XposedHelpers.findClassIfExists(
-                                        "android.net.wifi.ScanResult\$RadioChainInfo",
-                                        classLoader
-                                    )
-                                    if (rciClass != null) {
-                                        val emptyRciArray = ReflectArray.newInstance(rciClass, 0)
-                                        XposedHelpers.setObjectField(fakeScanResult, "radioChainInfos", emptyRciArray)
-                                    }
-                                } catch (e: Throwable) {
-                                }
+                                // wifiSsid + IE/RCI 兼容字段统一走 initScanResultCompatFields
+                                //（B41-F3/B43-X1 四条伪造路径同口径）：ColorOS / OxygenOS /
+                                // HyperOS 统计组件读 null 数组抛 NPE 可致 system_server 崩溃
+                                // 进安全模式，wifiSsid 供 API 29+ SDK getWifiSsid() 读 bytes；
+                                // 写入失败静默降级
+                                initScanResultCompatFields(fakeScanResult, finalSsid, classLoader)
                                 try {
                                     val offsetNanos = (rng.nextInt(200_000) * 1000L)
                                     XposedHelpers.setLongField(
@@ -298,21 +385,21 @@ internal fun LocationHooker.hookWifiState(
                         }
 
                         if (fakeList.isEmpty()) {
+                            // 无 wifi_json 兜底热点：进程级共享 rng + 按坐标派生随机盐（B43-F1），
+                            // BSSID 首字节强制本地管理位 (b0 and 0xFE) or 0x02——随机全局组播/OUI
+                            // 形态本身就是可检测特征（与 WifiScanResultHooker 同口径）
                             val lat = config.optDouble("lat", 0.0)
                             val lng = config.optDouble("lng", 0.0)
-                            val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
+                            val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong()) xor rng.nextLong()
                             val random = java.util.Random(seed)
                             for (i in 0 until 5) {
                                 val fakeWifi = org.json.JSONObject()
                                 fakeWifi.put("ssid", "WIFI_${random.nextInt(9000) + 1000}")
+                                val b0 = (random.nextInt(256) and 0xFE) or 0x02
                                 val bssid = String.format(
                                     "%02x:%02x:%02x:%02x:%02x:%02x",
-                                    random.nextInt(256),
-                                    random.nextInt(256),
-                                    random.nextInt(256),
-                                    random.nextInt(256),
-                                    random.nextInt(256),
-                                    random.nextInt(256)
+                                    b0, random.nextInt(256), random.nextInt(256),
+                                    random.nextInt(256), random.nextInt(256), random.nextInt(256)
                                 )
                                 fakeWifi.put("bssid", bssid)
                                 fakeWifi.put("level", -40 - random.nextInt(50))
@@ -349,12 +436,9 @@ internal fun LocationHooker.hookWifiState(
                                 ReflectArray.newInstance(scanDataClass, 1)
                             ReflectArray.set(fakeScanDataArray, 0, fakeScanData)
 
-                            // 主动回调 Listener，把假数据塞回去
-                            XposedHelpers.callMethod(
-                                listener,
-                                "onResults",
-                                fakeScanDataArray
-                            )
+                            // 交付假数据数组；回调统一挪到构造全部成功之后进行（B43-F4），
+                            // 构造中途抛异常时不会再对 listener 产生半截回调
+                            delivered = fakeScanDataArray
                         } else {
                             val scanDataClass = XposedHelpers.findClass(
                                 "android.net.wifi.WifiScanner\$ScanData",
@@ -369,21 +453,37 @@ internal fun LocationHooker.hookWifiState(
                             val fakeScanDataArray =
                                 ReflectArray.newInstance(scanDataClass, 1)
                             ReflectArray.set(fakeScanDataArray, 0, emptyScanData)
+                            delivered = fakeScanDataArray
+                        }
+                    } catch (e: Throwable) {
+                        // B43-F4：伪造路径上的任何反射异常（findClass/newInstance/setField）
+                        // 都不再走"吞掉+抑制+断回调"路径——delivered 保持 null，落到下方
+                        // chain.proceed 透传真实扫描，让原 listener 正常收到真实结果
+                        XposedBridge.log("[LocationSpoofer] WifiScanner 伪造失败: $e")
+                    }
+                    val deliveredArray = delivered
+                    if (deliveredArray != null) {
+                        try {
+                            // 伪造成功：主动回调 listener 把假数据塞回去
                             XposedHelpers.callMethod(
                                 listener,
                                 "onResults",
-                                fakeScanDataArray
+                                deliveredArray
                             )
+                        } catch (e: Throwable) {
+                            // 回调本身失败（签名差异等）同样透传真实扫描兜底，
+                            // 不让调用方既收不到伪造结果也收不到真实结果
+                            XposedBridge.log("[LocationSpoofer] WifiScanner onResults 回调失败: $e")
+                            return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                         }
-                    } catch (e: Throwable) {
-                        XposedBridge.log("[LocationSpoofer] WifiScanner 伪造失败: $e")
+                        return@hookAllMethods null
                     }
+                    return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 } else {
                     // mock_wifi=false：透传真实扫描结果，不注入空结果
                     // （空结果会让按周边 Wi-Fi 列表判网的 SDK / 校园网认证逻辑误判无网）
                     return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 }
-                return@hookAllMethods null
             }
         }
     } catch (e: Throwable) {

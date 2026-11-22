@@ -43,7 +43,11 @@ object AospVendor : SystemHookVendor {
             //   services.jar 里实际类为 GnssStatusProvider + GnssListenerMultiplexer）
             "com.android.server.location.gnss.GnssStatusProvider",
             "com.android.server.location.gnss.GnssListenerMultiplexer",
+            // pre-S 包名候选（B44-F1）：API<31 时 gnss 子包不存在，provider/helper 直接在
+            // com.android.server.location 下
+            "com.android.server.location.GnssStatusListenerHelper",
             // 老版本回退：provider 自带监听扇出
+            "com.android.server.location.GnssLocationProvider",
             "com.android.server.location.gnss.GnssLocationProvider",
         )
         SystemComponent.GNSS_NMEA_DISPATCH -> listOf(
@@ -53,19 +57,23 @@ object AospVendor : SystemHookVendor {
             "com.android.server.location.gnss.GnssManagerService",
             // 复用器基类：部分 ROM 的扇出直接挂在它或其子类上（ColorOS 16 实证形态）
             "com.android.server.location.gnss.GnssListenerMultiplexer",
+            // pre-S 包名候选（B44-F1）：API<31 时 provider 直接在 com.android.server.location 下
+            "com.android.server.location.GnssLocationProvider",
             // 旧版本回退：provider 自带 NMEA 处理（handleNmeaMessage）
             "com.android.server.location.gnss.GnssLocationProvider",
         )
         SystemComponent.WIFI_SERVICE -> listOf(
             "com.android.server.wifi.WifiServiceImpl",
-            "com.android.server.WifiService",
         )
         SystemComponent.WIFI_SCANNER_SERVICE -> listOf(
             "com.android.server.wifi.scanner.WifiScanningServiceImpl",
         )
         SystemComponent.CONNECTIVITY_SERVICE -> listOf(
+            // pre-T 真实旧名：minSdk=26 覆盖的老设备（API<31 时服务名未经 jarjar）按名解析全靠它
             "com.android.server.ConnectivityService",
-            "com.android.server.connectivity.ConnectivityService",
+            // Android 12+（Tethering APEX）：真机实证的实际类名（B44-F2），
+            // jarjar 重定位前缀为 android.net.connectivity（见 SALVAGE-XIAOMI-2026-11-17.md）
+            "android.net.connectivity.com.android.server.ConnectivityService",
         )
         SystemComponent.TELEPHONY_PHONE_MANAGER -> listOf(
             "com.android.internal.telephony.PhoneInterfaceManager",

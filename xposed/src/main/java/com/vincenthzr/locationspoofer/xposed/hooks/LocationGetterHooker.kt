@@ -101,7 +101,7 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             val thisObj = chain.thisObject
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
-                // 与 lat/lng 同帧配对：同一 Location 对象在 TTL 内返回同一个精度值
+                // 与 lat/lng 同帧配对：同一 Location 对象始终返回同一个精度值（B39-F11 按对象缓存）
                 result = cachedAccuracyFor(thisObj)
             }
 
@@ -114,6 +114,8 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             "hasAccuracy"
         ) { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            // 本应用自身（采集真实环境）直通（B32-X2/B39-F12）
+            if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
                 result = true
@@ -130,8 +132,9 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
 
             if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
             val thisObj = chain.thisObject
-            // 速度与坐标系无关，缓存键取固定值，与 lat/lng/accuracy 共用同一帧缓存机制
-            val motion = cachedMotionFor(thisObj, "WGS-84")
+            // 速度与坐标系无关：从同一对象缓存帧取（B39-F11），与 lat/lng 同帧；
+            // 此前固定 "WGS-84" 键与 lat/lng 的 defaultSys 不同 tick 槽，交替读取互顶
+            val motion = cachedMotionForSpeedBearing(thisObj)
             if (motion != null) {
                 result = motion.speed
             }
@@ -145,6 +148,8 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             "hasSpeed"
         ) { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            // 本应用自身直通（B32-X2/B39-F12）
+            if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
                 result = true
@@ -161,8 +166,8 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
 
             if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
             val thisObj = chain.thisObject
-            // 航向与坐标系无关，同 getSpeed 用固定缓存键
-            val motion = cachedMotionFor(thisObj, "WGS-84")
+            // 航向与坐标系无关：同 getSpeed 从同一对象缓存帧取（B39-F11）
+            val motion = cachedMotionForSpeedBearing(thisObj)
             if (motion != null) {
                 result = motion.bearing
             }
@@ -176,6 +181,8 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             "hasBearing"
         ) { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            // 本应用自身直通（B32-X2/B39-F12）
+            if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
                 result = true
@@ -188,18 +195,17 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             classLoader,
             "getAltitude"
         ) { chain, method ->
+            // 自排除（B32-X2/B39-F12）：本应用自身读到的海拔保持真实
+            val thisObj = chain.thisObject
             var result = chain.proceed(chain.args.toTypedArray())
+            if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
 
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
-                val baseAlt = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
-                val enableJitter = config.optBoolean("enable_jitter", true)
-                result = if (enableJitter && baseAlt > 0.0) {
-                    // 稍微抖动海拔，真实气压计存在起伏，±0.5米
-                    baseAlt + (rng.nextDouble() - 0.5)
-                } else {
-                    baseAlt
-                }
+                // 确定性 realisticAltitude + 按对象身份的帧缓存（B39-F1/B39-F11）：同对象多次读返回同一值。
+                // 此前未播种 rng 现场抽样，同一 Location 的 getAltitude() 连续两次差 ±0.5m，
+                // 目标 App 用它做高度一致性校验即露馅
+                result = cachedAltitudeFor(thisObj, config)
             }
 
             return@hookMethod result
@@ -211,6 +217,8 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             "hasAltitude"
         ) { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            // 本应用自身直通（B32-X2/B39-F12）
+            if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
                 result = true
@@ -218,29 +226,35 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
             return@hookMethod result
         }
 
-        // Android 8.0+ 速度、航向、垂直精度扩展接口
+        // Android 8.0+ 速度、航向、垂直精度扩展接口。本应用自身（采集真实环境）直通（B32-X2/B39-F12）
         try {
             XposedHelpers.hookMethod("android.location.Location", classLoader, "getSpeedAccuracyMetersPerSecond") { chain, _ ->
+                if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) 0.1f else chain.proceed(chain.args.toTypedArray())
             }
             XposedHelpers.hookMethod("android.location.Location", classLoader, "hasSpeedAccuracy") { chain, _ ->
+                if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) true else chain.proceed(chain.args.toTypedArray())
             }
             XposedHelpers.hookMethod("android.location.Location", classLoader, "getBearingAccuracyDegrees") { chain, _ ->
+                if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) 1.5f else chain.proceed(chain.args.toTypedArray())
             }
             XposedHelpers.hookMethod("android.location.Location", classLoader, "hasBearingAccuracy") { chain, _ ->
+                if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) true else chain.proceed(chain.args.toTypedArray())
             }
             XposedHelpers.hookMethod("android.location.Location", classLoader, "getVerticalAccuracyMeters") { chain, _ ->
+                if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) 1.2f else chain.proceed(chain.args.toTypedArray())
             }
             XposedHelpers.hookMethod("android.location.Location", classLoader, "hasVerticalAccuracy") { chain, _ ->
+                if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod chain.proceed(chain.args.toTypedArray())
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) true else chain.proceed(chain.args.toTypedArray())
             }
@@ -328,13 +342,14 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
 
         // 抹除 isFromMockProvider 标志位（strategy:100 的根本来源）
 
-        // Android 6~11: isFromMockProvider()
+        // Android 6~11: isFromMockProvider()。本应用自身（采集真实环境）直通（B32-X2/B39-F12）
         XposedHelpers.hookMethod(
             "android.location.Location",
             classLoader,
             "isFromMockProvider"
         ) { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
 
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
@@ -351,6 +366,7 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
                 "isMock"
             ) { chain, method ->
                 var result = chain.proceed(chain.args.toTypedArray())
+                if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
 
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
@@ -363,11 +379,12 @@ internal fun LocationHooker.hookLocationGetters(classLoader: ClassLoader, curren
         }
 
 
-        // ★ 拦截 getProvider：将 "mock" / "test" 提供者名隐藏，换成 "gps"
+        // ★ 拦截 getProvider：将 "mock" / "test" 提供者名隐藏，换成 "gps"。本应用自身直通
         XposedHelpers.hookMethod(
             "android.location.Location", classLoader, "getProvider"
         ) { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            if (currentPkg.substringBefore(":") == APP_PACKAGE_NAME) return@hookMethod result
 
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {

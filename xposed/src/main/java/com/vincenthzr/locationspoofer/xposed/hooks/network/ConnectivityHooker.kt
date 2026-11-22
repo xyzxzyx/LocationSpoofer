@@ -88,7 +88,20 @@ internal fun LocationHooker.hookConnectivityLayer(
                 val hasWifiData = isConnected && wifiObj!!.optJSONObject("connectedWifi") != null
                 if (hasWifiData) {
                     val currentInfo = result
-                    if (currentInfo != null) {
+                    // B42-F1：先读 chain.proceed 返回对象的 getType()——连接态改写此前无类型
+                    // 门控，会把任意类型的 NetworkInfo 就地改写成 TYPE_WIFI，破坏类型语义。
+                    // 与下方断开分支（type==1 门控）保持一致：仅当确为 TYPE_WIFI 才改写，
+                    // 其它类型（TYPE_MOBILE/TYPE_ETHERNET 等）原样透传
+                    val currentType = if (currentInfo != null) {
+                        try {
+                            XposedHelpers.callMethod(currentInfo, "getType") as Int
+                        } catch (e: Throwable) {
+                            -1
+                        }
+                    } else {
+                        -1
+                    }
+                    if (currentInfo != null && currentType == 1) {
                         try {
                             XposedHelpers.callMethod(currentInfo, "setIsAvailable", true)
                             val stateEnum = XposedHelpers.findClass(
@@ -117,7 +130,9 @@ internal fun LocationHooker.hookConnectivityLayer(
                             XposedHelpers.setObjectField(currentInfo, "mTypeName", "WIFI")
                         } catch (e: Throwable) {
                         }
-                    } else {
+                    } else if (currentInfo == null) {
+                        // getActiveNetworkInfo 无请求类型参数，语义即“当前活动网络”；
+                        // B42-F1 的按请求类型伪造约束只针对 getNetworkInfo(int)
                         if (isCoreSystemProcess) return@hookMethod result
                         val fakeInfo = buildFakeNetworkInfo()
                         if (fakeInfo != null) {
@@ -140,6 +155,21 @@ internal fun LocationHooker.hookConnectivityLayer(
                                     currentInfo,
                                     "mState",
                                     stateEnum.getField("DISCONNECTED").get(null)
+                                )
+                                // B42-F2：mState 与 mDetailedState 在 AOSP NetworkInfo 中相互
+                                // 独立（isConnected() 读 mState，getDetailedState() 直接返回
+                                // mDetailedState）。只写 mState 时，设备实际连着 Wi-Fi 的真实
+                                // 返回对象 mDetailedState 仍是 CONNECTED，会出现
+                                // isConnected()==false 而 getDetailedState()==CONNECTED 的
+                                // 自相矛盾状态——与连接态分支成对写两字段的既有风格保持一致
+                                val detailedStateEnum = XposedHelpers.findClass(
+                                    "android.net.NetworkInfo\$DetailedState",
+                                    classLoader
+                                )
+                                XposedHelpers.setObjectField(
+                                    currentInfo,
+                                    "mDetailedState",
+                                    detailedStateEnum.getField("DISCONNECTED").get(null)
                                 )
                                 XposedHelpers.callMethod(currentInfo, "setIsAvailable", false)
                                 return@hookMethod currentInfo
@@ -169,8 +199,23 @@ internal fun LocationHooker.hookConnectivityLayer(
                 val isConnected = wifiObj?.optBoolean("isConnected", false) ?: false
                 val hasWifiData = isConnected && wifiObj!!.optJSONObject("connectedWifi") != null
                 if (hasWifiData) {
+                    // B42-F1：读取请求类型参数（此前从未读取）。
+                    // ConnectivityManager.TYPE_WIFI == 1
+                    val requestedType = (chain.args.getOrNull(0) as? Int) ?: -1
                     val currentInfo = result
-                    if (currentInfo != null) {
+                    // 先读返回对象的 getType()，仅当其为 TYPE_WIFI 且与请求类型一致时才改写
+                    // 为 Wi-Fi 连接态；返回对象类型与请求类型不符、或非 Wi-Fi 一律透传不改写，
+                    // 保持 getType()==请求类型 不变量
+                    val currentType = if (currentInfo != null) {
+                        try {
+                            XposedHelpers.callMethod(currentInfo, "getType") as Int
+                        } catch (e: Throwable) {
+                            -1
+                        }
+                    } else {
+                        -1
+                    }
+                    if (currentInfo != null && currentType == 1 && requestedType == 1) {
                         try {
                             XposedHelpers.callMethod(currentInfo, "setIsAvailable", true)
                             val stateEnum = XposedHelpers.findClass(
@@ -199,11 +244,16 @@ internal fun LocationHooker.hookConnectivityLayer(
                             XposedHelpers.setObjectField(currentInfo, "mTypeName", "WIFI")
                         } catch (e: Throwable) {
                         }
-                    } else {
-                        if (isCoreSystemProcess) return@hookMethod result
-                        val fakeInfo = buildFakeNetworkInfo()
-                        if (fakeInfo != null) {
-                            return@hookMethod fakeInfo
+                    } else if (currentInfo == null) {
+                        // 仅当请求的就是 TYPE_WIFI 时才伪造连接态 Wi-Fi 信息；
+                        // 其它请求类型（TYPE_MOBILE/TYPE_ETHERNET 等）一律返回原 result
+                        //（含 null），不得伪造非请求类型的 WIFI 信息
+                        if (requestedType == 1) {
+                            if (isCoreSystemProcess) return@hookMethod result
+                            val fakeInfo = buildFakeNetworkInfo()
+                            if (fakeInfo != null) {
+                                return@hookMethod fakeInfo
+                            }
                         }
                     }
                 } else {
@@ -222,6 +272,21 @@ internal fun LocationHooker.hookConnectivityLayer(
                                     currentInfo,
                                     "mState",
                                     stateEnum.getField("DISCONNECTED").get(null)
+                                )
+                                // B42-F2：mState 与 mDetailedState 在 AOSP NetworkInfo 中相互
+                                // 独立（isConnected() 读 mState，getDetailedState() 直接返回
+                                // mDetailedState）。只写 mState 时，设备实际连着 Wi-Fi 的真实
+                                // 返回对象 mDetailedState 仍是 CONNECTED，会出现
+                                // isConnected()==false 而 getDetailedState()==CONNECTED 的
+                                // 自相矛盾状态——与连接态分支成对写两字段的既有风格保持一致
+                                val detailedStateEnum = XposedHelpers.findClass(
+                                    "android.net.NetworkInfo\$DetailedState",
+                                    classLoader
+                                )
+                                XposedHelpers.setObjectField(
+                                    currentInfo,
+                                    "mDetailedState",
+                                    detailedStateEnum.getField("DISCONNECTED").get(null)
                                 )
                                 XposedHelpers.callMethod(currentInfo, "setIsAvailable", false)
                                 return@hookMethod currentInfo
@@ -264,10 +329,52 @@ internal fun LocationHooker.hookConnectivityLayer(
                     val finalSsid =
                         if (ssidVal.isEmpty() || ssidVal == "<unknown ssid>") "HOME_WIFI" else ssidVal
                     val bssidVal = firstWifi.optString("bssid", "02:00:00:00:00:00")
-                    val freqVal = firstWifi.optInt("frequency", 2412)
+                    // B42-F7：频率必须先过 isValidSpoofWifiFrequency 校验才允许写入。导入 JSON
+                    // 缺 frequency 字段会落库 0 并经 locationToJson/putEnvironment 原样进入
+                    // 配置，若不校验，显式 0 会覆盖这里的 2412 缺省并直写 getFrequency() 可
+                    // 观测。校验不通过（0/负数/越界/非本仓库认可频段）时置 -1 哨兵，三处
+                    // mFrequency 写点统一经 writeFrequency 跳过写入，保持 WifiInfo 原值或
+                    // 构造默认值，绝不写入非法频段值
+                    val freqVal = firstWifi.optInt("frequency", 2412).let { f ->
+                        if (isValidSpoofWifiFrequency(f)) f else -1
+                    }
                     val macAddressVal = firstWifi.optString("macAddress", bssidVal)
                     val linkSpeedVal = firstWifi.optInt("linkSpeed", 65)
-                    val standardVal = firstWifi.optInt("wifiStandard", 6)
+                    // B42-F8：wifiStandard 来源校验——同一库内不同来源记录的该字段值域混杂
+                    //（导入缺字段落库显式 0=WIFI_STANDARD_UNKNOWN，与连接态自相矛盾；采集/
+                    // 手动来源硬编码 4/6）。仅当 key 存在且值落在合法 WIFI_STANDARD_* 常量域
+                    //（UNKNOWN=0, A=1, B=2, G=3, N=4, AC=5, AX=6, AD=7, BE=8）才采用；显式 0
+                    // 与越界值置 -1 哨兵跳过写入，三处 mWifiStandard 写点统一经
+                    // writeWifiStandard。key 缺失（无代际数据的裸配置）回退固定 6，保留既有
+                    // 伪造行为、避免在其余身份字段全伪造时泄露真机 Wi-Fi 代际。
+                    // 不做按 (bssid 前缀, frequency) 派生代际——OUI 不决定 802.11 代际，
+                    // 同频段频率无法区分 11N/11AC/11AX，技术上不可靠（交叉评审结论）
+                    val standardVal = if (firstWifi.has("wifiStandard")) {
+                        val v = firstWifi.optInt("wifiStandard", 6)
+                        if (v in 1..8) v else -1
+                    } else {
+                        6
+                    }
+
+                    // B42-F7/F8：三个写点（既有 WifiInfo 对象、WifiInfo.Builder 产物、
+                    // 反射回退构造对象）统一走同一入口，由哨兵值决定是否写入
+                    fun writeFrequency(target: Any) {
+                        if (freqVal != -1) {
+                            try {
+                                XposedHelpers.setIntField(target, "mFrequency", freqVal)
+                            } catch (e: Throwable) {
+                            }
+                        }
+                    }
+
+                    fun writeWifiStandard(target: Any) {
+                        if (standardVal != -1) {
+                            try {
+                                XposedHelpers.setIntField(target, "mWifiStandard", standardVal)
+                            } catch (e: Throwable) {
+                            }
+                        }
+                    }
 
                     if (currentInfo != null && currentInfo.javaClass.name.contains("WifiInfo")) {
                         try {
@@ -311,7 +418,7 @@ internal fun LocationHooker.hookConnectivityLayer(
                         } catch (e: Throwable) {
                         }
                         try {
-                            XposedHelpers.setIntField(currentInfo, "mFrequency", freqVal)
+                            writeFrequency(currentInfo)
                         } catch (e: Throwable) {
                         }
                         try {
@@ -323,11 +430,7 @@ internal fun LocationHooker.hookConnectivityLayer(
                         } catch (e: Throwable) {
                         }
                         try {
-                            XposedHelpers.setIntField(
-                                currentInfo,
-                                "mWifiStandard",
-                                standardVal
-                            )
+                            writeWifiStandard(currentInfo)
                         } catch (e: Throwable) {
                         }
                     } else {
@@ -367,7 +470,7 @@ internal fun LocationHooker.hookConnectivityLayer(
 
                             builtInfo?.let { info ->
                                 try {
-                                    XposedHelpers.setIntField(info, "mFrequency", freqVal)
+                                    writeFrequency(info)
                                 } catch (e: Throwable) {
                                 }
                                 try {
@@ -387,11 +490,7 @@ internal fun LocationHooker.hookConnectivityLayer(
                                 } catch (e: Throwable) {
                                 }
                                 try {
-                                    XposedHelpers.setIntField(
-                                        info,
-                                        "mWifiStandard",
-                                        standardVal
-                                    )
+                                    writeWifiStandard(info)
                                 } catch (e: Throwable) {
                                 }
                             }
@@ -475,11 +574,7 @@ internal fun LocationHooker.hookConnectivityLayer(
                             } catch (e: Throwable) {
                             }
                             try {
-                                XposedHelpers.setIntField(
-                                    fakeWifiInfo,
-                                    "mFrequency",
-                                    freqVal
-                                )
+                                writeFrequency(fakeWifiInfo)
                             } catch (e: Throwable) {
                             }
                             try {
@@ -491,11 +586,7 @@ internal fun LocationHooker.hookConnectivityLayer(
                             } catch (e: Throwable) {
                             }
                             try {
-                                XposedHelpers.setIntField(
-                                    fakeWifiInfo,
-                                    "mWifiStandard",
-                                    standardVal
-                                )
+                                writeWifiStandard(fakeWifiInfo)
                             } catch (e: Throwable) {
                             }
                         }
@@ -559,4 +650,25 @@ internal fun LocationHooker.hookConnectivityLayer(
     }
 
     XposedBridge.log("[LocationSpoofer] Connectivity layer hooks installed")
+}
+
+/**
+ * B42-F7：伪造 Wi-Fi 频率合法性校验。合法集合与本仓库唯一的频率→信道换算定义对齐
+ * （core-data MacVendorHelper.frequencyToChannel，其单测明确断言 2473、5826、5950、
+ * 7120 等频点返回 0）：
+ * - 2.4GHz：2412..2472（信道 1..13）与 2484（信道 14）；2473..2483 无对应信道，非法；
+ * - 5GHz：5170..5825（信道 34..165）；
+ * - 6GHz：5955..7115 且 (freq-5950)%5==0（信道 1..233，Wi-Fi 6E/7 编号）。
+ * 不采用 [2412,2497]/[5160,5985]/[5955,7115] 区间：其中 2473-2483、5160-5169、
+ * 5826-5954、非 5 的倍数 6GHz 频点与 frequencyToChannel 换算冲突（例如 5958MHz、
+ * 6001MHz 换算得信道 0；6000MHz 反而是合法信道 10——(6000-5950)%5==0），
+ * 且 5160-5985 与 5955-7115 在 5955-5985 重叠，疑为笔误。
+ * 校验不通过（含导入 JSON 缺字段落库产生的显式 0/负数/越界值）返回 false，
+ * 调用方跳过 mFrequency 写入，保持 WifiInfo 原值或构造默认值。
+ */
+internal fun isValidSpoofWifiFrequency(freq: Int): Boolean {
+    return freq == 2484 ||
+        freq in 2412..2472 ||
+        freq in 5170..5825 ||
+        (freq in 5955..7115 && (freq - 5950) % 5 == 0)
 }

@@ -23,6 +23,7 @@ import com.vincenthzr.locationspoofer.utils.RouteEngine
 import com.vincenthzr.locationspoofer.utils.SessionStartAnchor
 import com.vincenthzr.locationspoofer.xposed.hooks.*
 import java.lang.reflect.*
+import java.lang.ref.WeakReference
 import kotlin.math.*
 import io.github.libxposed.api.*
 import org.json.JSONObject
@@ -66,56 +67,131 @@ internal fun effectiveSessionNow(config: JSONObject): Long =
 // 同一个 Location 对象的 getLatitude / getLongitude / getAccuracy 会在同一帧被多次调用，
 // 若各自现场抽样，lat 与 lng 会来自两次不同的抖动步进（OU 随机游走），返回的 (lat, lng)
 // 组合从未被同时采样过——真实 Location 的字段是不可变常量，这是纯内部矛盾。
-// 这里按对象 + 坐标系 + TTL 窗口缓存一次抽样：窗口内的 lat / lng / accuracy 共享同一帧。
+//
+// 缓存按 Location 对象身份挂（B39-F11）：键必须是 IdentityWeakKey——android.location.Location
+// 重写了 equals，两个字段相同的不同实例会在 equals 键下撞槽（先例：TargetProcessKeepAlive.kt /
+// TelephonyCallbackDelivery.kt / SystemLocationServiceHooker.kt 均用 Collections.synchronizedMap
+// + WeakHashMap）。旧实现是「全局单槽 + 200ms TTL」：两个不同坐标系键（BD-09/GCJ-02/WGS-84）
+// 的对象交替读取会互相顶掉唯一槽位，毫秒级即落到不同 tick 帧（3m/s 路线下差 0.3-1.0m）；
+// TTL 过期后同一对象重读又重新抽样，与"真实 Location 字段不可变"矛盾。按对象缓存后，
+// 同一 Location 无论与其他对象交替读取、或间隔超过 TTL 重读，都始终返回同一次抽样。
+//
+// 采样是绝对时间确定性函数（getJitteredLocation / getJitteredAccuracy，见 CoordinateConverter.kt），
+// miss 时重算与当时 tick 帧同值；投递侧 tick 缓存（TICK_SAMPLE_TTL_MS=300）保留不动：
+// 每次投递都是新 Location 实例（LocationCopies.fakeSlot 拷贝构造 / freshFakeLocation），
+// 新对象缓存未命中即取新帧推进，只有旧对象重读被钉住。
 
-private const val FRAME_SAMPLE_TTL_MS = 200L
-
-private val frameLock = Any()
-private var frameOwner: Any? = null
-private var frameSys: String? = null
-private var frameAt: Long = 0L
-private var frameMotion: SpoofedMotion? = null
-
-private val accuracyLock = Any()
-private var accuracyOwner: Any? = null
-private var accuracyAt: Long = 0L
-private var accuracyValue: Float = 0f
-
-/** 该 Location 对象在 TTL 内返回同一份抽样；缺省坐标系不同则各自抽样 */
-internal fun LocationHooker.cachedMotionFor(thisObj: Any?, defaultSystem: String): SpoofedMotion? {
-    val now = System.currentTimeMillis()
-    synchronized(frameLock) {
-        if (thisObj != null && frameOwner === thisObj && frameSys == defaultSystem &&
-            now - frameAt < FRAME_SAMPLE_TTL_MS
-        ) {
-            return frameMotion
-        }
+/** 按对象身份的弱引用键：Location 重写了 equals/hashCode，必须用 identityHashCode + === 比对 */
+private class IdentityWeakKey(ref: Any) : WeakReference<Any>(ref) {
+    private val hash: Int = System.identityHashCode(ref)
+    override fun hashCode(): Int = hash
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        val o = other as? IdentityWeakKey ?: return false
+        if (o.hash != hash) return false
+        val mine = get() ?: return false
+        val theirs = o.get() ?: return false
+        return mine === theirs
     }
-    val motion = getCurrentSpoofedMotion(defaultSystem)
-    synchronized(frameLock) {
-        frameOwner = thisObj
-        frameSys = defaultSystem
-        frameAt = now
-        frameMotion = motion
-    }
-    return motion
 }
 
-/** 该 Location 对象在 TTL 内返回同一个精度值（与坐标帧配对） */
-internal fun LocationHooker.cachedAccuracyFor(thisObj: Any?): Float {
-    val now = System.currentTimeMillis()
-    synchronized(accuracyLock) {
-        if (thisObj != null && accuracyOwner === thisObj && now - accuracyAt < FRAME_SAMPLE_TTL_MS) {
-            return accuracyValue
+/** 一个 Location 对象的完整帧样本：lat/lng（按坐标系键）+ accuracy + speed/bearing + altitude（同对象同条目，B39-F11） */
+private class ObjectFrame {
+    val motionBySys = HashMap<String, SpoofedMotion>()
+    var accuracy: Float = 0f
+    var accuracySet: Boolean = false
+    var altitude: Double = 0.0
+    var altitudeConfig: JSONObject? = null
+}
+
+// 弱引用缓存本身；清扫节流与迭代共用 map 监视器（Collections.synchronizedMap 的迭代必须手动锁 map）
+private val frameSamples = java.util.Collections.synchronizedMap(java.util.WeakHashMap<IdentityWeakKey, ObjectFrame>())
+private var lastSweepAt: Long = 0L
+
+/** 该 Location 对象的帧样本（不存在则创建）；500ms 节流清扫已失效条目，防守卫早退对象长期占内存 */
+private fun frameFor(thisObj: Any?, create: Boolean): ObjectFrame? {
+    if (thisObj == null) return null
+    val key = IdentityWeakKey(thisObj)
+    val existing = frameSamples[key]
+    if (existing != null || !create) return existing
+    val created = ObjectFrame()
+    val winner = frameSamples.putIfAbsent(key, created)
+    val frame = winner ?: created
+    if (winner == null) {
+        val now = System.currentTimeMillis()
+        synchronized(frameSamples) {
+            if (now - lastSweepAt > 500) {
+                lastSweepAt = now
+                val it = frameSamples.entries.iterator()
+                while (it.hasNext()) {
+                    if (it.next().key.get() == null) it.remove()
+                }
+            }
         }
     }
-    val value = getJitteredAccuracy()
-    synchronized(accuracyLock) {
-        accuracyOwner = thisObj
-        accuracyAt = now
-        accuracyValue = value
+    return frame
+}
+
+/** 该 Location 对象始终返回同一海拔（与其余帧字段同对象同条目，B39-F1/B39-F11） */
+internal fun LocationHooker.cachedAltitudeFor(thisObj: Any?, config: JSONObject): Double {
+    val frame = frameFor(thisObj, create = true) ?: return RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
+    synchronized(frame) {
+        val cfgId = frame.altitudeConfig
+        if (cfgId !== config) {
+            // 纯确定性（B39-F1）：realisticAltitude 本身只依赖 (config, now)——地形由坐标决定、漂移用
+            // 固定种子，与投递侧/NMEA（同一函数、同一 effectiveSessionNow 时间基）完全同值。
+            // getter 侧不叠加任何微起伏：此前 ±0.5m sin 起伏只存在于 getter 路径，与投递侧注入的
+            // 海拔、NMEA GGA 海拔各差 ±0.5m，目标 App 用它做高度一致性校验即露馅
+            frame.altitude = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
+            frame.altitudeConfig = config
+        }
+        return frame.altitude
     }
-    return value
+}
+
+/**
+ * 该 Location 对象无论与其他对象交替读取、或间隔超过 TTL 重读，都返回同一次抽样。
+ * motion 为 null（未激活等）时不缓存，保持旧"重读重抽样"的失败模式（失败态不该被钉住）。
+ */
+internal fun LocationHooker.cachedMotionFor(thisObj: Any?, defaultSystem: String): SpoofedMotion? {
+    val motion = getCurrentSpoofedMotion(defaultSystem)
+    if (motion == null) return null
+    val frame = frameFor(thisObj, create = true) ?: return motion
+    synchronized(frame) {
+        frame.motionBySys.getOrPut(defaultSystem) { motion }
+        return frame.motionBySys[defaultSystem]
+    }
+}
+
+/** 该 Location 对象返回同一个精度值（与坐标帧同对象同条目，B39-F11） */
+internal fun LocationHooker.cachedAccuracyFor(thisObj: Any?): Float {
+    val frame = frameFor(thisObj, create = true) ?: return getJitteredAccuracy()
+    synchronized(frame) {
+        if (!frame.accuracySet) {
+            frame.accuracy = getJitteredAccuracy()
+            frame.accuracySet = true
+        }
+        return frame.accuracy
+    }
+}
+
+/**
+ * getSpeed / getBearing 用的共享帧（B39-F11 配套）：速度与航向和坐标系无关，
+ * 优先复用该对象已抽样的坐标帧（任一坐标系键，speed/bearing 取同一 rawMotion），与 lat/lng 同帧；
+ * 对象还没有任何帧才按 WGS-84 抽一帧并挂上（新对象每心跳仍取新帧推进，见 tick 缓存注释）。
+ * 此前 getSpeed/getBearing 固定以 "WGS-84" 为键，与 lat/lng 的 defaultSys 键不同 tick 槽，
+ * baidu/amap 对象即使未过期也会落到不同帧。
+ */
+internal fun LocationHooker.cachedMotionForSpeedBearing(thisObj: Any?): SpoofedMotion? {
+    val frame = frameFor(thisObj, create = true) ?: return getCurrentSpoofedMotion("WGS-84")
+    synchronized(frame) {
+        frame.motionBySys["WGS-84"]?.let { return it }
+        val iterator = frame.motionBySys.entries.iterator()
+        if (iterator.hasNext()) return iterator.next().value
+        val motion = getCurrentSpoofedMotion("WGS-84") ?: return null
+        frame.motionBySys["WGS-84"] = motion
+        return motion
+    }
 }
 
 /** [packageName]：接收位置的 App，系统进程里投递时传它，按 App 应用"配置应用坐标系"里的设置 */

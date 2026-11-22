@@ -27,7 +27,8 @@ import com.vincenthzr.locationspoofer.xposed.utils.XposedBridge
 object VendorRegistry {
 
     /**
-     * 所有已知适配器。顺序不影响选择结果（选择只看 [SystemHookVendor.priority]），
+     * 所有已知适配器。选择只看 [SystemHookVendor.priority]；priority 并列时按 [ALL] 中的注册顺序
+     * 取先注册者（当前依赖同家族适配器互斥，并列不可达），
      * 但请把 [AospVendor] 放在最后，直观表达"它是兜底"。
      *
      * 版本级适配器默认比父厂商适配器高 10 个优先级；未匹配具体版本时自动回落到家族适配器，
@@ -44,14 +45,24 @@ object VendorRegistry {
         AospVendor, // 兜底基线，priority = Int.MIN_VALUE
     )
 
-    /** 当前设备命中的适配器：所有 [SystemHookVendor.matches] 为真者中 [SystemHookVendor.priority] 最大的一个。 */
+    /**
+     * 当前设备命中的适配器：所有 [SystemHookVendor.matches] 为真者中 [SystemHookVendor.priority]
+     * 最大的一个（并列时取 [ALL] 中先注册者）。
+     */
     val active: SystemHookVendor by lazy { select(VendorProfile.current) }
 
     private var logged = false
 
-    /** 选择逻辑本身是纯函数，便于单元测试直接喂伪造的设备画像 */
-    internal fun select(profile: VendorProfile): SystemHookVendor {
-        val chosen = ALL.filter {
+    /**
+     * 选择逻辑本身是纯函数，便于单元测试直接喂伪造的设备画像与伪造的候选列表。
+     * [candidates] 缺省为 [ALL]：生产路径（含 [active]）语义完全不变，测试可传入任意候选子集
+     * 验证"过滤 / 兜底 / 并列"规则。
+     */
+    internal fun select(
+        profile: VendorProfile,
+        candidates: List<SystemHookVendor> = ALL,
+    ): SystemHookVendor {
+        val chosen = candidates.filter {
             try {
                 it.matches(profile)
             } catch (t: Throwable) {

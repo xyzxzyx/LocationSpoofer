@@ -124,9 +124,11 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                 // 强制启动代理注入，无论当前active是true还是false。
                 // 真正的状态校验在代理注入器的Timer中进行。
 
-                val args = chain.args
-                for (i in args.indices) {
-                    val arg = args[i] ?: continue
+                // libxposed api 102 的 chain.args 返回不可变 List（B39-F1）：
+                // 不能就地赋值替换参数，复制成数组、替换对应元素后再 proceed
+                val newArgs = chain.args.toTypedArray()
+                for (i in newArgs.indices) {
+                    val arg = newArgs[i] ?: continue
 
                     // 检查它是否实现了 OnNmeaMessageListener
                     val isOnNmea = try {
@@ -150,14 +152,19 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
 
                     if (isOnNmea) {
                         XposedBridge.log("[GPS_Spoofer] Detected addNmeaListener(OnNmeaMessageListener)! Starting active injector.")
-                        args[i] = createOnNmeaMessageListenerProxy(arg, classLoader)
+                        val proxy = createOnNmeaMessageListenerProxy(arg, classLoader)
+                        // 记录 original → proxy 映射：removeNmeaListener 还原成 proxy 才能真正注销（B39-F1）
+                        nmeaProxyByOriginal[arg] = proxy
+                        newArgs[i] = proxy
                     } else if (isGpsNmea) {
                         XposedBridge.log("[GPS_Spoofer] Detected addNmeaListener(GpsStatus.NmeaListener)! Starting active injector.")
-                        args[i] = createGpsStatusNmeaListenerProxy(arg, classLoader)
+                        val proxy = createGpsStatusNmeaListenerProxy(arg, classLoader)
+                        nmeaProxyByOriginal[arg] = proxy
+                        newArgs[i] = proxy
                     }
                 }
 
-                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                return@hookAllMethods chain.proceed(newArgs)
             }
 
             // Hook 取消注册 NmeaListener
@@ -166,14 +173,24 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
                 "removeNmeaListener"
             ) { chain, method ->
 
-                for (arg in chain.args) {
-                    if (arg != null) {
-                        nmeaTimers.remove(arg)?.cancel()
+                // libxposed api 102 的 chain.args 返回不可变 List（B39-F1）：复制后再替换
+                val newArgs = chain.args.toTypedArray()
+                for (i in newArgs.indices) {
+                    val arg = newArgs[i] ?: continue
+                    // 先还原成 proxy 再清状态：系统里登记的是 proxy，不还原就注销不掉（B39-F1）
+                    val proxy = nmeaProxyByOriginal[arg]
+                    if (proxy != null) {
+                        newArgs[i] = proxy
+                        XposedBridge.log("[GPS_Spoofer] removeNmeaListener: original restored to proxy for unregister.")
+                    } else {
                         XposedBridge.log("[GPS_Spoofer] removeNmeaListener called, canceled timer.")
                     }
+                    // 清 per-listener 状态（timer 与 proxy 映射按原 listener 记录）
+                    nmeaTimers.remove(arg)?.cancel()
+                    nmeaProxyByOriginal.remove(arg)
                 }
 
-                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                return@hookAllMethods chain.proceed(newArgs)
             }
         } catch (e: Throwable) {
             XposedBridge.log(e)
@@ -477,10 +494,21 @@ internal fun LocationHooker.hookLocationProviders(classLoader: ClassLoader, curr
 
             XposedHelpers.hookAllMethods(lmClazz, "isProviderEnabled") { chain, _ ->
                 val config = readConfig()
-                if (config != null && config.optBoolean("active", false) && currentPkg.substringBefore(":") != APP_PACKAGE_NAME) {
+                // 仅对标准系统 provider 且系统真实开关为关时强制 true（B39-F2）：
+                // 其他 provider（OEM 私有/fused 变体）透传，系统本来就开着时也不必改写。
+                // 注意：不能用 chain.thisObject.isProviderEnabled(requested) 探测真实开关——
+                // 该方法本身正被本 hookAllMethods 顶层拦截，会自递归至栈溢出。
+                // 改为 proceed 一次拿真实结果：real==false 且满足 active/非宿主/白名单才改写 true。
+                val requested = chain.args.firstOrNull() as? String
+                val real = chain.proceed(chain.args.toTypedArray())
+                if (real == false &&
+                    config != null && config.optBoolean("active", false) &&
+                    currentPkg.substringBefore(":") != APP_PACKAGE_NAME &&
+                    requested != null && requested in STOCK_PROVIDER_NAMES
+                ) {
                     return@hookAllMethods true
                 }
-                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                return@hookAllMethods real
             }
 
             XposedHelpers.hookAllMethods(lmClazz, "getAllProviders") { chain, _ ->

@@ -39,6 +39,8 @@ import com.vincenthzr.locationspoofer.APP_PACKAGE_NAME
 internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
     val amapLocClass = "com.amap.api.location.AMapLocation"
     val amapLocClazz = XposedHelpers.findClassIfExists(amapLocClass, classLoader)
+    // AMapLocationClient 实例 → 上一次注册的监听器：同一 client 重复注册时移除旧实例防泄漏（B37-F2）
+    val previousListenerByClient = java.util.concurrent.ConcurrentHashMap<Any, Any>()
 
     if (amapLocClazz != null && hookedCallbackClasses.putIfAbsent(amapLocClazz, true) == null) {
         try {
@@ -46,6 +48,8 @@ internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
             try {
                 XposedHelpers.hookAllConstructors(amapLocClazz) { chain, _ ->
                     val result = chain.proceed(chain.args.toTypedArray())
+                    // 自排除（B32-X2/B39-F12）：本应用自身构造的 AMapLocation 保持真实值
+                    if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllConstructors result
                     val amapLoc = chain.thisObject
                     if (amapLoc != null) {
                         val config = readConfig()
@@ -218,6 +222,8 @@ internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
                         if (hookedCallbackClasses.putIfAbsent(listenerClazz, true) == null) {
                             try {
                                 XposedHelpers.hookAllMethods(listenerClazz, "onLocationChanged") { innerChain, _ ->
+                                    // 自排除（B32-X2/B39-F12）：本应用自身的 AMap 回调保持真实值
+                                    if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                                     val config = readConfig() ?: return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                                     if (!config.optBoolean("active", false) || innerChain.args.isEmpty()) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                                     val amapLoc = innerChain.args[0] ?: return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
@@ -239,10 +245,26 @@ internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
                             } catch (_: Throwable) {}
                         }
                         if (LocationHooker.hasTypeByName(listener.javaClass, "com.amap.api.location.AMapLocationListener")) {
+                            // 同一 client 重复 setLocationListener（SDK stop→start 复用同一监听器除外）：
+                            // 先移除该 client 之前捕获的旧实例再登记新实例，防止 capturedAMapListeners
+                            // 无限增长（B37-F2 监听器泄漏）。按 client 实例映射记录上一次的监听器。
+                            val client = chain.thisObject
+                            val previous = previousListenerByClient[client]
+                            if (previous != null && previous !== listener) {
+                                capturedAMapListeners.remove(previous)
+                            }
+                            previousListenerByClient[client] = listener
                             capturedAMapListeners.addIfAbsent(listener)
                         }
                     } catch (_: Throwable) {}
                 }
+                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            }
+
+            // AMapLocationClient.onDestroy：注销时清理该 client 的捕获监听器（B37-F2）
+            XposedHelpers.hookAllMethods(clientClazz, "onDestroy") { chain, _ ->
+                val client = chain.thisObject
+                previousListenerByClient.remove(client)?.let { capturedAMapListeners.remove(it) }
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
 
@@ -271,7 +293,7 @@ internal fun LocationHooker.hookAMapSDK(classLoader: ClassLoader) {
                             try { XposedHelpers.setDoubleField(amapLoc, "mLongitude", motion.lng) } catch (_: Throwable) {}
                             try { XposedHelpers.callMethod(amapLoc, "setLocationType", 1) } catch (_: Throwable) {}
                             try { XposedHelpers.callMethod(amapLoc, "setGpsAccuracyStatus", 1) } catch (_: Throwable) {}
-                            try { XposedHelpers.callMethod(amapLoc, "setSatellites", config.optInt("satellite_count", 20)) } catch (_: Throwable) {}
+                            try { XposedHelpers.callMethod(amapLoc, "setSatellites", config.optInt("satellite_count", 20).coerceIn(4, 32)) } catch (_: Throwable) {}
                             try { XposedHelpers.callMethod(amapLoc, "setRadius", getJitteredAccuracy()) } catch (_: Throwable) {}
                             return@hookAllMethods amapLoc
                         }

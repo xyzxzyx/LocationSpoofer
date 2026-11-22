@@ -1,6 +1,7 @@
 package com.vincenthzr.locationspoofer.xposed.utils
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Test
@@ -24,11 +25,10 @@ class CallScopeTest {
     @Test fun `permission exceptions cannot leak the target onto a binder thread`() {
         val scope = CallScope<Any>()
         val denied = SecurityException("location permission denied")
-        try {
+        val thrown = assertThrows(SecurityException::class.java) {
             scope.withValue(Any()) { throw denied }
-        } catch (actual: SecurityException) {
-            assertSame(denied, actual)
         }
+        assertSame(denied, thrown)
         assertNull(scope.current)
         assertEquals("original result", scope.withValue(null) { "original result" })
     }

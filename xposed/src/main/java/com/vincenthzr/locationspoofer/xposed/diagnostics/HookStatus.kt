@@ -125,14 +125,38 @@ object HookStatus {
             return
         }
         for (path in reportPaths(proc)) {
+            // B37-F3：把 tmp 引用提到 try 外，catch 分支才能清掉半途写入的残留
+            var pending: File? = null
             try {
                 val file = File(path)
                 val tmp = File(file.parentFile, "${file.name}.tmp")
+                pending = tmp
                 tmp.writeText(json.toString())
-                tmp.setReadable(true, false)
-                if (tmp.renameTo(file)) return
+                // 收紧为 owner-only（B37-F3）：root 读取不需要 world-readable，
+                // 组/其他可读会把 hook 状态细节暴露给其他 App。注意单独
+                // setReadable(true, true) 达不到目的：libcore 的 setPermission0
+                // 只在现有 mode 上做 |=/&~（enable=true 只加位），清不掉
+                // writeText 默认 0666&~umask 留下的组/其他读位；
+                // 先全清读写位再置回 owner 位，整体重设为 0600。
+                tmp.setReadable(false, false)
+                tmp.setReadable(true, true)
+                tmp.setWritable(false, false)
+                tmp.setWritable(true, true)
+                if (tmp.renameTo(file)) {
+                    // B33-F1：写定后清理其余回退路径上的旧代次报告。双路径下 App 读端
+                    // 对候选路径短路取第一份可读报告，之前的写曾退到第二条路径时，旧报告
+                    // 会残留在死路径上，首选路径恢复后又被持续读到（同开机内 isStale 拦不住）。
+                    // 删除失败静默忽略，不影响本次写结果。
+                    for (stale in HookStatusFiles.stalePaths(proc.name, path)) {
+                        runCatching { File(stale).delete() }
+                    }
+                    return
+                }
+                // rename 失败删除 tmp 残留（同目录下堆积 .tmp 文件）
+                tmp.delete()
             } catch (_: Throwable) {
-                // 该目录不可写，尝试下一个位置
+                // 该目录不可写，尝试下一个位置；best-effort 清掉半途写入的 tmp 残留
+                pending?.delete()
             }
         }
     }

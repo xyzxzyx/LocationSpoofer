@@ -73,10 +73,10 @@ internal object GnssConstellationTable {
     fun nmeaPrn(svid: Int, constellation: Int): Int =
         if (constellation == GLONASS) svid + 64 else svid
 
-    /** NMEA talker 前缀：GPGSV / BDGSV / GLGSV / GAGSV */
+    /** NMEA talker 前缀：GPGSV / GBGSV / GLGSV / GAGSV（出站用标准 GB，B39-F8；入站 BD 兼容） */
     fun talker(constellation: Int): String = when (constellation) {
         GLONASS -> "GL"
-        BDS -> "BD"
+        BDS -> "GB"
         GALILEO -> "GA"
         else -> "GP"
     }
@@ -84,7 +84,9 @@ internal object GnssConstellationTable {
     fun talkerConstellation(talker: String): Int? = when (talker.uppercase()) {
         "GP" -> GPS
         "GL" -> GLONASS
-        "BD" -> BDS
+        // 出站 BD 亦接受 GB（B38-F3/B39-F8）：标准 NMEA 里北斗 talker 是 GB，
+        // BD 是历史扩展；保留入站 BD 兼容
+        "GB", "BD" -> BDS
         "GA" -> GALILEO
         else -> null
     }
@@ -101,10 +103,12 @@ internal object GnssConstellationTable {
             val baseElev = BASE_ELEVATIONS[i]
             val baseAz = BASE_AZIMUTHS[i]
 
-            // 平滑仰角与方位角慢速轨道运行
-            val driftStep = ((timeStepSec + i * 3) % 360).toFloat()
-            val elevation = (baseElev + (driftStep % 10 - 5)).coerceIn(16f, 88f)
-            val azimuth = (baseAz + driftStep * 0.1f) % 360f
+            // 仰角微扰改连续函数（B38-F2/B38-F4 合并）：base ± sin(timeStep·ω + i·φ)·幅度。
+            // 原 (driftStep % 10 - 5) 是 -9°/s 的锯齿跳变，接收方的卫星仰角平滑性校验
+            // （相邻两次 GSV 仰角差过大）会把这种跳变标为异常
+            val phase = timeStepSec * 0.05f + i * 0.7f
+            val elevation = (baseElev + kotlin.math.sin(phase) * 4f).coerceIn(16f, 88f)
+            val azimuth = (baseAz + timeStepSec * 0.1f + i * 0.3f) % 360f
 
             val jitter = if (enableJitter) JITTER_TABLE[((timeStepSec + i).toInt() and 15)] else 0f
             // 真实满格强信号典型值: 34~43 dB-Hz

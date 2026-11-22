@@ -40,10 +40,19 @@ internal fun LocationHooker.hookAntiDetection(classLoader: ClassLoader) {
     try {
         val appOpsClass = XposedHelpers.findClassIfExists("android.app.AppOpsManager", classLoader)
         if (appOpsClass != null) {
+            // 定位与蓝牙 op 拆成两组（B37-F1）：蓝牙 op 由 mock_bluetooth 开关门控，
+            // 不再无条件谎报——开启模拟但未配信标时蓝牙 op 返回 ALLOWED 会让 App 真的去
+            // 调蓝牙 API，打到服务端真实校验被拒抛 SecurityException（高德闪退面）
             val locationOpSet = setOf(
-                0, 1, 2, 12, 41, 42, 59, 77, // OP_COARSE_LOCATION, OP_FINE_LOCATION, OP_GPS, OP_NEIGHBORING_CELLS, OP_MONITOR_LOCATION, OP_MONITOR_HIGH_POWER_LOCATION, OP_BLUETOOTH_SCAN etc.
+                0, 1, 2, 12, 41, 42, 59, // OP_COARSE_LOCATION, OP_FINE_LOCATION, OP_GPS, OP_NEIGHBORING_CELLS, OP_MONITOR_LOCATION, OP_MONITOR_HIGH_POWER_LOCATION etc.
                 "android:coarse_location", "android:fine_location", "android:gps",
-                "android:monitor_location", "android:monitor_location_high_power",
+                "android:monitor_location", "android:monitor_location_high_power"
+            )
+            // 77 = OP_BLUETOOTH_SCAN（int 形式），与字符串形式的蓝牙 op 同组：
+            // 都受 mock_bluetooth 门控（B37-F1），避免谎报后 App 真调未拦截的蓝牙 API 被
+            // Binder 对端拒绝抛 SecurityException（高德闪退面）
+            val bluetoothOpSet = setOf(
+                77,
                 "android:bluetooth_scan", "android:bluetooth_connect", "android:bluetooth_advertise"
             )
 
@@ -66,9 +75,17 @@ internal fun LocationHooker.hookAntiDetection(classLoader: ClassLoader) {
                             return@hookAllMethods 1
                         }
 
-                        // 定位与蓝牙相关操作自检，返回 MODE_ALLOWED (0)
+                        // 定位相关操作自检，返回 MODE_ALLOWED (0)
                         if (opArg != null && locationOpSet.contains(opArg)) {
                             return@hookAllMethods 0
+                        }
+                        // 蓝牙相关操作：仅在 mock_bluetooth 开启时谎报（与 checkSelfPermission/
+                        // hasSystemFeature 的门控一致），否则放行真实校验
+                        if (opArg != null && bluetoothOpSet.contains(opArg)) {
+                            if (config.optBoolean("mock_bluetooth", false)) {
+                                return@hookAllMethods 0
+                            }
+                            return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                         }
 
                         // 其余操作（如相机 OP_CAMERA、录音等）正常放行，避免破坏人脸识别活体检测底层权限

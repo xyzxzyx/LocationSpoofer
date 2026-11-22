@@ -206,6 +206,125 @@ private fun isStillTarget(packageName: String, uid: Int, config: JSONObject): Bo
 /** 包名可用于按 App 选坐标系时返回它，占位包名返回 null */
 private fun recipientPackage(packageName: String?): String? = packageName?.takeUnless { it in PLACEHOLDER_PACKAGES }
 
+// =========================================================================
+// GMS 双源矛盾（OEM 机型）。
+//
+// 背景：AOSP 基线机型已把 com.google.android.gms 移出基线豁免名单（AospVendor
+// removedBaseExemptPackages，GMS 就是原生机的定位融合引擎，照常喂模拟数据）；
+// ColorOS/HyperOS/OneUI/OriginOS/MagicOS/Flyme 等有自家定位融合服务的机型**未**移除豁免。
+// 这些机型上 GMS 拿到的是真实 Wi-Fi/基站的 network/fused 定位，同时又作为普通订阅者
+// 收到系统派发的伪造 GPS 帧：同一时刻两个坐标源互相打架，GMS 融合引擎往往判伪造
+// GPS"移动过快"而回退真实位置（双源矛盾）。
+//
+// 处理：GMS 的豁免保留（不进目标名单，避免污染它的非定位功能），但把"喂模拟数据"的
+// 路径对 GMS 单独放行：
+// 1. injectGmsNetworkFusedFix——向 network/fused provider 注入带 INJECTED_FIX_EXTRA 与
+//    fusionProvider 标记的伪造帧（injectGnssFixIntoSystem 的姊妹路径），让 GMS 的融合
+//    输入与伪造 GPS 同源；
+// 2. 各改写点（getLastLocation / getCurrentLocation / acceptLocationChange /
+//    deliverOnLocationChanged）对 GMS 订阅者同样改写成一帧伪造副本，堵住缓存读取与
+//    network/fused 直供的真实坐标；
+// 3. onReportLocation 记住 network/fused 的 provider manager 供注入使用。
+// GMS 的监听注册也照常捕获（仅登记，心跳侧 isStillTarget=false 不会误推），
+// 否则 acceptLocationChange / Transport 侧拿不到它的 uid/包名无法识别。
+// =========================================================================
+
+private const val GMS_PACKAGE = "com.google.android.gms"
+
+/** GMS 进程的 UID（system_server 里查一次缓存；查不到返回 -1，之后所有 GMS 判定按 false 处理） */
+@Volatile
+private var cachedGmsUid: Int = -1
+
+private fun gmsCallerUid(): Int {
+    if (cachedGmsUid > 0) return cachedGmsUid
+    val uid = runCatching {
+        SystemHookUtils.getSystemContext()?.packageManager?.getPackageUid(GMS_PACKAGE, 0)
+    }.getOrNull() ?: -1
+    if (uid > 0) cachedGmsUid = uid
+    return uid
+}
+
+/**
+ * 当前机型是否处于"GMS 豁免未移除 + 厂商自有融合服务"的双源矛盾场景：
+ * OEM 家族（非 AOSP 基线）且 GMS 仍在豁免名单里。纯机型条件，与模拟是否开启无关。
+ */
+private fun gmsDualSourceVendor(): Boolean {
+    if (!SystemHookUtils.EXEMPT_PACKAGES.contains(GMS_PACKAGE)) return false
+    return try {
+        VendorRegistry.active.family != RomFamily.AOSP
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+/** gmsDualSourceVendor + 模拟已开启 */
+private fun gmsDualSourceActive(config: JSONObject?): Boolean =
+    config != null && config.optBoolean("active", false) && gmsDualSourceVendor()
+
+/**
+ * IPC 入口用的 GMS 来电识别：显式包名、CallerIdentity / 请求对象里的 UID（含
+ * clearCallingIdentity 前抓到的 overrideUid）与 Binder.getCallingUid() 任一命中即算。
+ */
+private fun isGmsCallerArgs(pkg: String?, overrideUid: Int?, args: List<Any?>): Boolean {
+    if (pkg == GMS_PACKAGE) return true
+    val gmsUid = gmsCallerUid()
+    if (gmsUid <= 0) return false
+    val uid = overrideUid ?: android.os.Binder.getCallingUid()
+    if (uid == gmsUid) return true
+    for (arg in args) {
+        if (arg == null) continue
+        if (arg is android.app.PendingIntent &&
+            runCatching { arg.creatorPackage == GMS_PACKAGE }.getOrDefault(false)
+        ) return true
+        val className = arg.javaClass.simpleName
+        if (className.contains("Identity") || className.contains("Request") ||
+            className.contains("Registration") || className == "AttributionSource"
+        ) {
+            try {
+                if ((XposedHelpers.callMethod(arg, "getUid") as? Int) == gmsUid) return true
+            } catch (_: Throwable) {}
+            try {
+                if (XposedHelpers.getIntField(arg, "mUid") == gmsUid) return true
+            } catch (_: Throwable) {}
+        }
+    }
+    return false
+}
+
+/** 从注册 identity 解出的（包名, uid）是否属于 GMS——acceptLocationChange / Transport 侧使用 */
+private fun isGmsSubscriber(pkg: String?, uid: Int?): Boolean {
+    if (pkg == GMS_PACKAGE) return true
+    if (uid == null) return false
+    val gmsUid = gmsCallerUid()
+    return gmsUid > 0 && uid == gmsUid
+}
+
+/** Transport 侧的 GMS 订阅者判定：登记信息（uid/包名）、回退包名与 PendingIntent 创建者任一命中 */
+private fun isGmsTransportSubscriber(
+    listenerInfo: ListenerRegistrationInfo?,
+    callbackInfo: CallbackRegistrationInfo?,
+    targetPkg: String?,
+    pi: android.app.PendingIntent?
+): Boolean {
+    if (isGmsSubscriber(listenerInfo?.packageName, listenerInfo?.uid)) return true
+    if (isGmsSubscriber(callbackInfo?.packageName, callbackInfo?.uid)) return true
+    if (targetPkg == GMS_PACKAGE) return true
+    if (pi != null && runCatching { pi.creatorPackage == GMS_PACKAGE }.getOrDefault(false)) return true
+    return false
+}
+
+/** GMS 双源路径日志：与 logWhitelistMatch 同款 5 秒节流，避免每次 IPC 都刷 */
+private val gmsSoftLogTimes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+private fun logGmsSoft(key: String, message: String) {
+    val now = System.currentTimeMillis()
+    val last = gmsSoftLogTimes[key] ?: 0L
+    if (now - last > 5000L) {
+        gmsSoftLogTimes[key] = now
+        logLoc(message)
+    }
+}
+
 /**
  * 从注册参数里尽力解析调用方进程 PID（CallerIdentity / IBinder.getPid），拿不到返回 -1。
  * 用于冻结检测：冻结目标降频投递保活（见 [isProcessFrozen]）。
@@ -302,7 +421,10 @@ private fun LocationHooker.ensureCallbackHooked(callback: Any, vararg deliveryMe
                     val pkg = listenerInfo?.packageName ?: callbackInfo?.packageName
                     val uid = listenerInfo?.uid ?: callbackInfo?.uid ?: -1
                     val isTarget = when {
-                        pkg != null -> isStillTarget(pkg, uid, config)
+                        pkg != null -> isStillTarget(pkg, uid, config) ||
+                            // GMS 双源：豁免保留，但派发到 GMS 监听的帧同样改写（与 acceptLocationChange
+                            // 同款软改写；两层的改写是幂等的——同一 tick 内按包名取到同一帧坐标）
+                            (gmsDualSourceActive(config) && isGmsSubscriber(pkg, uid.takeIf { it > 0 }))
                         else -> spoofedListenerInstances.contains(innerChain.thisObject)
                     }
                     if (isTarget) {
@@ -414,6 +536,98 @@ private fun LocationHooker.injectGnssFixIntoSystem(classLoader: ClassLoader) {
 }
 
 /**
+ * OEM 双源矛盾路径：向系统 network/fused provider 注入带 [LocationCopies.INJECTED_FIX_EXTRA]
+ * 与 fusionProvider 标记的伪造定位（[injectGnssFixIntoSystem] 的姊妹路径）。
+ *
+ * 这些机型的 GMS 豁免未移除：GMS 收到的是真实 Wi-Fi/基站的 network/fused 定位，同时作为普通
+ * 订阅者又拿到伪造 GPS 帧，融合引擎两源打架。把伪造帧打进 network/fused 后，GMS 的融合输入
+ * 与伪造 GPS 同源——真实 network 定位不再到达 GMS（isInjected 拦截 + 各改写点对 GMS 的软改写）。
+ * 非目标 App 与"最后已知位置"缓存照旧把带标记帧过滤掉，不污染其他订阅者。
+ */
+private fun LocationHooker.injectGmsNetworkFusedFix(classLoader: ClassLoader) {
+    val config = readConfig() ?: return
+    if (!gmsDualSourceActive(config)) return
+    val motion = getCurrentSpoofedMotion("WGS-84") ?: return
+    val altitude = RouteEngine.realisticAltitude(config, effectiveSessionNow(config))
+    val accuracy = getJitteredAccuracy()
+
+    for (providerName in arrayOf("network", "fused")) {
+        val manager = findProviderManagerByName(providerName) ?: continue
+        val location = SystemHookUtils.buildFakeLocation(classLoader, providerName, motion, altitude, accuracy) ?: continue
+        // 打上心跳注入标记：非目标订阅者、缓存、真实定位兜底据此把它过滤掉
+        LocationCopies.markInjected(location)
+        try {
+            val extras = XposedHelpers.callMethod(location, "getExtras") as? android.os.Bundle
+            extras?.putString("fusionProvider", providerName)
+            if (extras != null) XposedHelpers.callMethod(location, "setExtras", extras)
+        } catch (_: Throwable) {}
+        val result = runCatching {
+            val resultClass = XposedHelpers.findClass("android.location.LocationResult", classLoader)
+            runCatching { XposedHelpers.callStaticMethod(resultClass, "wrap", location) }.getOrNull()
+                ?: runCatching {
+                    val array = java.lang.reflect.Array.newInstance(location.javaClass, 1)
+                        .also { java.lang.reflect.Array.set(it, 0, location) }
+                    XposedHelpers.callStaticMethod(resultClass, "create", array)
+                }.getOrNull()
+        }.getOrNull() ?: continue
+        try {
+            XposedHelpers.callMethod(manager, "onReportLocation", result)
+            if (!gmsNetworkInjectLogged) {
+                gmsNetworkInjectLogged = true
+                logLoc("[SysLoc] GMS dual-source: injecting spoofed network/fused fixes (${manager.javaClass.name})")
+            }
+        } catch (t: Throwable) {
+            if (!gmsNetworkInjectLogged) {
+                gmsNetworkInjectLogged = true
+                logLoc("[SysLoc] GMS dual-source: inject network/fused fix failed: $t")
+            }
+        }
+    }
+}
+
+/** network/fused 的 LocationProviderManager 实例，注入用；与 gpsProviderManager 同样的记忆方式 */
+@Volatile
+private var networkProviderManager: Any? = null
+@Volatile
+private var fusedProviderManager: Any? = null
+
+@Volatile
+private var gmsNetworkInjectLogged = false
+
+private fun findProviderManagerByName(name: String): Any? {
+    val existing = when (name) {
+        "network" -> networkProviderManager
+        "fused" -> fusedProviderManager
+        else -> null
+    }
+    if (existing != null) return existing
+    // 与 findGpsProviderManager 同款兜底：开机早期尚无 IPC 记下实例时，从 ServiceManager 取
+    val service = locationManagerServiceInstance
+        ?: runCatching {
+            Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String::class.java)
+                .invoke(null, "location")
+        }.getOrNull()?.also { locationManagerServiceInstance = it }
+        ?: return null
+    val managers = runCatching { XposedHelpers.getObjectField(service, "mProviderManagers") as? Iterable<*> }.getOrNull()
+        ?: return null
+    managers.forEach { manager ->
+        if (manager == null) return@forEach
+        rememberProviderManager(manager)
+        val mName = runCatching { XposedHelpers.getObjectField(manager, "mName") as? String }.getOrNull()
+        when (mName) {
+            "network" -> if (networkProviderManager == null) networkProviderManager = manager
+            "fused" -> if (fusedProviderManager == null) fusedProviderManager = manager
+        }
+    }
+    return when (name) {
+        "network" -> networkProviderManager
+        "fused" -> fusedProviderManager
+        else -> null
+    }
+}
+
+/**
  * 启动 system_server 内部的主动心跳推送定时器
  * 当目标应用处于活动状态时，此定时器主动向客户端 Binder 投递平滑的伪造坐标、
  * 20+ 真实多星座卫星（GnssStatus）以及标准 NMEA-0183 报文，彻底消除 GPS 状态测试工具卫星数为 0 的问题。
@@ -436,6 +650,11 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                 // 0. 全局模式：每秒向系统 GPS provider 注入一帧伪造 GNSS 定位，不依赖是否抓到了目标 App 的监听
                 try {
                     injectGnssFixIntoSystem(classLoader)
+                } catch (_: Throwable) {}
+
+                // 0.1 OEM 双源矛盾：向 network/fused 注入同源伪造帧，让豁免中的 GMS 融合输入与伪造 GPS 同步
+                try {
+                    injectGmsNetworkFusedFix(classLoader)
                 } catch (_: Throwable) {}
 
                 // 0.5 目标进程保活（必须在"无监听器就 return"之前：目标被杀时监听器恰好全空，
@@ -529,7 +748,7 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
 
                 // 2. 推送 20+ 真实卫星星座给目标应用 IGnssStatusListener (GnssStatus / GpsStatus)
                 if (activeGnssStatusBinders.isNotEmpty()) {
-                    val satCount = config.optInt("satellite_count", 20)
+                    val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                     val enableJitter = config.optBoolean("enable_jitter", true)
                     val gnssStatus = GnssFastMockEngine.getOrCreateSpoofedGnssStatus(
                         classLoader,
@@ -565,8 +784,15 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
 
                 // 3. 推送标准 NMEA-0183 报文流给目标应用 IGnssNmeaListener
                 if (activeGnssNmeaBinders.isNotEmpty()) {
-                    val nmeas = buildMockNmeaSentences(motion, altitude, accuracy, config)
                     val nowMs = System.currentTimeMillis()
+                    // B39-X1：NMEA 与同 tick 的 Location 投递（上文第 1 段）同源——Location
+                    // 已按接收者 getCurrentSpoofedMotion("WGS-84", recipientPackage(...)) 取坐标系，
+                    // NMEA 此前却在循环外用全局 motion 一把梭：app_coordinate_systems 给目标
+                    // 配置了自定义坐标系（尤其 system_hook_packages 白名单内、不在 LSPosed
+                    // 作用域、只能走系统侧的 App）时，同秒 Location 按自定义系、NMEA 按默认
+                    // WGS-84，两通道差数百米。改为循环内逐接收者换算，句子集按包名缓存，
+                    // 同 tick 同包只构造一次；注册即推路径已传 explicitPkg，这里对齐首帧口径。
+                    val nmeaByPkg = HashMap<String?, List<String>>()
                     for ((binder, info) in activeGnssNmeaBinders) {
                         if (!binder.isBinderAlive) {
                             activeGnssNmeaBinders.remove(binder)
@@ -575,6 +801,12 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                         if (!isStillTarget(info.packageName, info.uid, config)) continue
                         // 冻结目标暂停 NMEA 流：同上，解冻即恢复
                         if (isProcessFrozen(info.pid)) continue
+                        val recipient = recipientPackage(info.packageName)
+                        val nmeas = nmeaByPkg.getOrPut(recipient) {
+                            // 取不到按接收者的 motion 时回退全局 motion，与第 1 段写法一致
+                            val appMotion = getCurrentSpoofedMotion("WGS-84", recipient) ?: motion
+                            buildMockNmeaSentences(appMotion, altitude, accuracy, config)
+                        }
                         val callback = info.listener
                         pending++
                         deliverPool.execute {
@@ -754,14 +986,52 @@ private fun LocationHooker.tryTargetProcessKeepAlive(config: JSONObject) {
             // App 侧 TargetProcessKeepAlive 靠这个 action 区分"保活拉起"与"目标自身启动"，
             // 前者提升失败要 stopSelf 清 5 秒义务，后者绝不能替目标停服务
             .setAction(TargetProcessKeepAlive.ACTION_KEEPALIVE_START)
+        // 跨进程义务登记（B41-X2）：启动【前】把"这次拉起是我们的"写进目标数据目录的
+        // 义务标记文件（组件名 -> 时间戳，TTL 与 PENDING_OUR_START_TTL_MS 一致）。system_server
+        // 与目标进程不共享内存（pendingOurStarts 写不进目标），而 Service.onCreate 没有
+        // Intent 参数、无法凭 hook 参数判 action——不登记的话，路径 C 拉起的新实例在
+        // onCreate 阶段既不认领也不止损，义务处理被推迟到 onStartCommand 分流，真机上
+        // "等分流的窗口里义务已超时"的 RemoteServiceException 就发生在这条过晚路径上。
+        // fail-closed：任何候选目录都写不进标记时不发起这次启动——宁可这次拉活失败
+        // （10 秒后重试），也绝不让 5 秒义务带着无人认领的风险进入目标进程
+        val dataDirCandidates = linkedSetOf<String>().apply {
+            runCatching {
+                pm.getServiceInfo(cn, 0).applicationInfo?.dataDir?.takeIf { it.isNotBlank() }
+            }.getOrNull()?.let { add(it) }
+            runCatching {
+                add(android.os.Environment.getDataDirectory().absolutePath + "/data/" + pkg)
+            }
+            add("/data/user/0/$pkg")   // CE 目录标准路径（按首用户命名，兼容迁移场景）
+            add("/data/user_de/0/$pkg") // device-protected 目录：CE 还没解锁时也能写/读
+            add("/data/data/$pkg")     // 传统符号链接路径兜底
+        }
+        val registered = dataDirCandidates.any { dir ->
+            TargetProcessKeepAlive.registerPendingOurStartMarker(dir, pkg, cn.className)
+        }
+        if (!registered) {
+            logLoc("[KeepAlive] system start aborted for $pkg (${cn.className}): pending-our-start marker unwritable in all of $dataDirCandidates")
+            continue
+        }
         val ok = runCatching { ctx.startForegroundService(intent) }.isSuccess
         if (ok) {
             // 启动成功才标记"已提升"：此前在 pickService 之前就标记，候选缺失时
             // 本会话永远不会再尝试
             keepAliveStarted.add(uid)
             if (!procAlive) keepAlivePullAt[uid] = now
+        } else {
+            // startForegroundService 被拒时义务从未置位，标记不会被消费——顺手清掉，
+            // 不让残留标记把 10 秒后目标自己起同名服务的新实例误认领成"我们的"
+            for (dir in dataDirCandidates) {
+                runCatching {
+                    java.io.File(dir, TargetProcessKeepAlive.pendingMarkerFileName(pkg, cn.className)).delete()
+                }
+            }
+            // 静默出口必须留痕：每次心跳都会走到这里的静默分支，不打印的话链路断点无迹可循
+            logLoc("[KeepAlive] system start FGS for $pkg (${cn.className}): failed")
         }
-        logLoc("[KeepAlive] system start FGS for $pkg (${cn.className}): ${if (ok) "ok" else "failed"}")
+        if (ok) {
+            logLoc("[KeepAlive] system start FGS for $pkg (${cn.className}): ok")
+        }
     }
 }
 
@@ -794,7 +1064,7 @@ private fun LocationHooker.dispatchGnssStatus(listener: Any, gnssStatus: Any?, c
                     val cfg = readConfig()
                     GnssFastMockEngine.getOrCreateSpoofedGnssStatus(
                         classLoader,
-                        cfg?.optInt("satellite_count", 20) ?: 20,
+                        (cfg?.optInt("satellite_count", 20) ?: 20).coerceIn(4, 32),
                         cfg?.optBoolean("enable_jitter", true) ?: true,
                         null
                     )
@@ -806,7 +1076,7 @@ private fun LocationHooker.dispatchGnssStatus(listener: Any, gnssStatus: Any?, c
                 // Android 7~10：6 个数组参数；Android 11 的旧接口多一个 basebandCn0 数组
                 val cfg = readConfig()
                 val sv = GnssFastMockEngine.buildLegacySvArrays(
-                    cfg?.optInt("satellite_count", 20) ?: 20,
+                    (cfg?.optInt("satellite_count", 20) ?: 20).coerceIn(4, 32),
                     cfg?.optBoolean("enable_jitter", true) ?: true
                 )
                 if (svMethod.parameterCount == 6) {
@@ -885,7 +1155,7 @@ private fun LocationHooker.buildMockNmeaSentences(
     val speedStr = String.format(java.util.Locale.US, "%.2f", speedKnots)
     val bearingStr = String.format(java.util.Locale.US, "%.1f", motion.bearing)
     val altStr = String.format(java.util.Locale.US, "%.1f", altitude)
-    val satCount = config.optInt("satellite_count", 20)
+    val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
 
     // $GPRMC
     val rmc = "GPRMC,$timeUtc,A,$latStr,$latHem,$lngStr,$lngHem,$speedStr,$bearingStr,$dateUtc,,,A"
@@ -895,10 +1165,12 @@ private fun LocationHooker.buildMockNmeaSentences(
     val gga = "GPGGA,$timeUtc,$latStr,$latHem,$lngStr,$lngHem,1,$satCount,0.8,$altStr,M,0.0,M,,"
     sentences.add("$$gga*${calculateNmeaChecksum(gga)}")
 
-    // $GPGSA / $GPGSV / $BDGSV / $GLGSV / $GAGSV：
-    // 与 GGA 的 satellite_count 同源（此前 GSA 固定列 12 颗、GSV 固定 10+6，口径互相矛盾）
-    sentences.add(NmeaRewrite.gsaSentence(satCount))
-    sentences.addAll(NmeaRewrite.gsvSentences(satCount, now / 1000L))
+    // $GPGSA/$GBGSA/$GLGSA/$GAGSA / $GPGSV / $GBGSV / $GLGSV / $GAGSV：
+    // 与 GGA 的 satellite_count 同源（此前 GSA 固定列 12 颗、GSV 固定 10+6，口径互相矛盾）。
+    // GSA 按星座拆句、全部句 PRN 总数 == satellite_count（B39-F2/B47-X1），与 GGA 第 8 字段、
+    // GnssStatus usedInFix 对齐。enable_jitter 与 GnssStatus/GpsSatellite 通道同口径（B38-F2）
+    sentences.addAll(NmeaRewrite.gsaSentences(satCount))
+    sentences.addAll(NmeaRewrite.gsvSentences(satCount, now / 1000L, config.optBoolean("enable_jitter", true)))
 
     return sentences
 }
@@ -986,6 +1258,26 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                 val config = readConfig() ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
                 val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
+
+                // GMS 双源软改写：豁免保留、但缓存读取换成伪造副本，消除与伪造 GPS 的同刻矛盾
+                if (gmsDualSourceActive(config) && isGmsCallerArgs(explicitPkg, overrideUid, chain.args)) {
+                    val gmsMotion = getCurrentSpoofedMotion("WGS-84")
+                    if (gmsMotion != null) {
+                        val gmsProvider = SystemHookUtils.extractProvider(chain.args)
+                        val gmsLoc = SystemHookUtils.buildFakeLocation(
+                            classLoader,
+                            gmsProvider,
+                            gmsMotion,
+                            RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
+                            getJitteredAccuracy()
+                        )
+                        if (gmsLoc != null) {
+                            logGmsSoft("gll:$gmsProvider", "[SysLoc] GMS dual-source: getLastLocation($gmsProvider) spoofed")
+                            return@hookAllMethods gmsLoc
+                        }
+                    }
+                }
+
                 val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)
 
                 if (!isTarget) {
@@ -1049,7 +1341,15 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                     if (config != null) {
                         val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
                         val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
-                        val isTarget = SystemHookUtils.isCaptureCandidate(chain.thisObject, explicitPkg, config, overrideUid)
+                        var isTarget = SystemHookUtils.isCaptureCandidate(chain.thisObject, explicitPkg, config, overrideUid)
+
+                        // GMS 双源：登记其监听供改写点识别（仅登记，不推送、不判目标）
+                        if (!isTarget && gmsDualSourceActive(config) &&
+                            isGmsCallerArgs(explicitPkg, overrideUid, chain.args)
+                        ) {
+                            isTarget = true
+                            logGmsSoft("reg", "[SysLoc] GMS dual-source: listener registration captured (will be rewritten per-subscriber)")
+                        }
 
                         if (isTarget) {
                             val listener = chain.args.firstOrNull { arg ->
@@ -1143,6 +1443,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                         val binder = (listener as? IInterface)?.asBinder() ?: (listener as? IBinder)
                         if (binder != null) {
                             activeListenerBinders.remove(binder)
+                            // B46-F1: App 主动注销时反向 unlinkToDeath，释放 DeathRecipient 强引用
+                            ModuleBinderDeaths.unwatch(binder)
                         }
                         spoofedListenerInstances.remove(listener)
                     }
@@ -1166,7 +1468,15 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                 if (config != null) {
                     val explicitPkg = SystemHookUtils.extractPackageName(chain.args)
                     val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
-                    val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)
+                    var isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, explicitPkg, config, overrideUid)
+
+                    // GMS 双源：单次定位也不放行真实 network/fused 结果，改发伪造帧
+                    if (!isTarget && gmsDualSourceActive(config) &&
+                        isGmsCallerArgs(explicitPkg, overrideUid, chain.args)
+                    ) {
+                        isTarget = true
+                        logGmsSoft("gcl", "[SysLoc] GMS dual-source: getCurrentLocation spoofed (proactive fake fix)")
+                    }
 
                     if (isTarget) {
                         val callback = chain.args.firstOrNull { arg ->
@@ -1304,7 +1614,7 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                     if (config.optBoolean("active", false)) {
                                         val gnssStatus = GnssFastMockEngine.getOrCreateSpoofedGnssStatus(
                                             classLoader,
-                                            config.optInt("satellite_count", 20),
+                                            config.optInt("satellite_count", 20).coerceIn(4, 32),
                                             config.optBoolean("enable_jitter", true),
                                             null
                                         )
@@ -1340,6 +1650,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                     val binder = (callback as? IInterface)?.asBinder() ?: (callback as? IBinder)
                     if (binder != null) {
                         activeGnssStatusBinders.remove(binder)
+                        // B46-F1: App 主动注销时反向 unlinkToDeath，释放 DeathRecipient 强引用
+                        ModuleBinderDeaths.unwatch(binder)
                     }
                 }
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
@@ -1408,6 +1720,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                     val binder = (callback as? IInterface)?.asBinder() ?: (callback as? IBinder)
                     if (binder != null) {
                         activeGnssNmeaBinders.remove(binder)
+                        // B46-F1: App 主动注销时反向 unlinkToDeath，释放 DeathRecipient 强引用
+                        ModuleBinderDeaths.unwatch(binder)
                     }
                 }
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
@@ -1466,6 +1780,26 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                     val overrideUid = SystemHookUtils.extractCallerUid(chain.args)
                     val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, pkgName, config, overrideUid)
                     if (!isTarget) {
+                        // GMS 双源软改写：network/fused 的"最后已知位置"缓存对 GMS 也换成伪造副本
+                        if (gmsDualSourceActive(config) && isGmsCallerArgs(pkgName, overrideUid, chain.args)) {
+                            val gmsMotion = getCurrentSpoofedMotion("WGS-84")
+                            if (gmsMotion != null) {
+                                val gmsProvider = try {
+                                    XposedHelpers.getObjectField(chain.thisObject, "mName") as? String
+                                } catch (_: Throwable) { null } ?: "fused"
+                                val gmsLoc = SystemHookUtils.buildFakeLocation(
+                                    classLoader,
+                                    gmsProvider,
+                                    gmsMotion,
+                                    RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),
+                                    getJitteredAccuracy()
+                                )
+                                if (gmsLoc != null) {
+                                    logGmsSoft("pgll:$gmsProvider", "[SysLoc] GMS dual-source: provider getLastLocation($gmsProvider) spoofed")
+                                    return@hookAllMethods gmsLoc
+                                }
+                            }
+                        }
                         // 系统缓存的"最后已知位置"可能是心跳注入的伪造定位，非目标 App 换成最近一次真实定位
                         val real = chain.proceed(chain.args.toTypedArray())
                         if (!LocationCopies.isInjected(real)) return@hookAllMethods real
@@ -1657,6 +1991,8 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                                 val binder = (arg as? IInterface)?.asBinder() ?: (arg as? IBinder)
                                 if (binder != null) {
                                     activeListenerBinders.remove(binder)
+                                    // B46-F1: App 主动注销时反向 unlinkToDeath，释放 DeathRecipient 强引用
+                                    ModuleBinderDeaths.unwatch(binder)
                                 }
                                 spoofedListenerInstances.remove(arg)
                             }
@@ -1717,7 +2053,12 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                             }
                         }
                         val isTarget = SystemHookUtils.isTargetCaller(chain.thisObject, pkg, config, uid)
-                        if (isTarget) {
+                        // GMS 双源软改写：GMS 豁免保留，但其订阅帧（真实 network/fused）也按当前模拟改写
+                        val isGmsSub = !isTarget && gmsDualSourceActive(config) && isGmsSubscriber(pkg, uid)
+                        if (isGmsSub) {
+                            logGmsSoft("alc", "[SysLoc] GMS dual-source: acceptLocationChange rewritten for GMS subscriber")
+                        }
+                        if (isTarget || isGmsSub) {
                             val motion = getCurrentSpoofedMotion("WGS-84", pkg)
                             if (motion != null) {
                                 val fakeArgs = LocationCopies.fakeArgs(chain.args, motion, RouteEngine.realisticAltitude(config, effectiveSessionNow(config)), getJitteredAccuracy())
@@ -1773,6 +2114,11 @@ internal fun LocationHooker.hookSystemLocationService(classLoader: ClassLoader) 
                             }
                             else -> isTarget = (listener != null && spoofedListenerInstances.contains(listener)) ||
                                 (cb != null && spoofedListenerInstances.contains(cb))
+                        }
+                        // GMS 双源软改写：Transport 派发链对 GMS 订阅者同样替换伪造副本
+                        if (!isTarget && gmsDualSourceActive(config) && isGmsTransportSubscriber(listenerInfo, callbackInfo, targetPkg, pi)) {
+                            isTarget = true
+                            logGmsSoft("trans", "[SysLoc] GMS dual-source: transport delivery rewritten for GMS")
                         }
                         if (isTarget) {
                             val motion = getCurrentSpoofedMotion("WGS-84", recipientPackage(targetPkg))
@@ -1912,10 +2258,12 @@ private fun LocationHooker.rewritePendingIntentLocations(thisObject: Any?, args:
         val pi = thisObject as? android.app.PendingIntent
         val trackedPkg = pi?.let { activePendingIntents[it] }
         val pkg = trackedPkg ?: pi?.creatorPackage
-        // 抓到的 PendingIntent 也按当前设置重新判断
+        // 抓到的 PendingIntent 也按当前设置重新判断；GMS 双源：其 PendingIntent 里的定位同样改写
         val isTarget = when {
-            trackedPkg != null -> isStillTarget(trackedPkg, -1, config)
-            pkg != null -> SystemHookUtils.isTargetCaller(thisObject, pkg, config)
+            trackedPkg != null -> isStillTarget(trackedPkg, -1, config) ||
+                (gmsDualSourceActive(config) && trackedPkg == GMS_PACKAGE)
+            pkg != null -> SystemHookUtils.isTargetCaller(thisObject, pkg, config) ||
+                (gmsDualSourceActive(config) && pkg == GMS_PACKAGE)
             else -> false
         }
         if (isTarget) {
@@ -1930,15 +2278,30 @@ private fun LocationHooker.rewritePendingIntentLocations(thisObject: Any?, args:
                         for (key in arrayOf(android.location.LocationManager.KEY_LOCATION_CHANGED, "location")) {
                             @Suppress("DEPRECATION")
                             val loc = arg.getParcelableExtra<android.os.Parcelable>(key) as? android.location.Location ?: continue
-                            arg.putExtra(key, LocationCopies.fakeArgs(listOf(loc), motion, altitude, accuracy)[0] as android.os.Parcelable)
+                            // fail-closed：槽位被抑制（拷贝与全新构造全败）时移除该 extra 抑制本次投递，
+                            // 绝不把带真实定位的 Intent 原样放行给目标（与"PendingIntent 缺 extra"的
+                            // 抑制口径一致，见 LocationCopies.kt 头注释）；强转改用安全形式，
+                            // 任何异常也不能逃出本循环——外层 hook 会用原 args proceed（fail-open）
+                            val faked = LocationCopies.fakeArgs(listOf(loc), motion, altitude, accuracy)[0]
+                            if (faked == null) {
+                                arg.removeExtra(key)
+                            } else {
+                                arg.putExtra(key, faked as android.os.Parcelable)
+                            }
                         }
                         try {
                             @Suppress("DEPRECATION")
                             val locList = arg.getParcelableArrayListExtra<android.location.Location>("locations")
                             if (!locList.isNullOrEmpty()) {
+                                // putParcelableArrayListExtra 只收 java.util.ArrayList（Serializable/Parcelable），
+                                // 而 fakeArgs 的 List 分支按原 List 语义重建（可能是 unmodifiableList 等
+                                // 非 ArrayList 类型，B38-F10），所以这里不依赖返回的具体类型，
+                                // 逐元素重建 java.util.ArrayList（元素已是伪造副本，null 槽位丢弃）
                                 @Suppress("UNCHECKED_CAST")
-                                val copies = LocationCopies.fakeArgs(listOf(locList), motion, altitude, accuracy)[0] as ArrayList<android.location.Location>
-                                arg.putParcelableArrayListExtra("locations", copies)
+                                val faked = LocationCopies.fakeArgs(listOf(locList), motion, altitude, accuracy)[0] as? List<android.location.Location>
+                                if (!faked.isNullOrEmpty()) {
+                                    arg.putParcelableArrayListExtra("locations", ArrayList(faked))
+                                }
                             }
                         } catch (_: Throwable) {}
                     }
@@ -1961,7 +2324,7 @@ private fun LocationHooker.hookGnssStatusListenerCallback(listener: Any) {
             val info = binder?.let { activeGnssStatusBinders[it] }
             if (config != null && config.optBoolean("active", false) && info != null && isStillTarget(info.packageName, info.uid, config)) {
                 val args = chain.args
-                val satCount = config.optInt("satellite_count", 20)
+                val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                 val enableJitter = config.optBoolean("enable_jitter", true)
 
                 if (args.size == 1) {
@@ -2057,7 +2420,7 @@ internal fun LocationHooker.hookGnssSvStatusDispatch(classLoader: ClassLoader) {
                         return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                     }
                     try {
-                        val satCount = config.optInt("satellite_count", 20)
+                        val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
                         val enableJitter = config.optBoolean("enable_jitter", true)
                         val sv = GnssFastMockEngine.buildLegacySvArrays(satCount, enableJitter)
                         val outArgs = chain.args.toTypedArray()
@@ -2203,7 +2566,7 @@ private fun LocationHooker.rewriteSvStatusDispatchArgs(chain: io.github.libxpose
         return chain.proceed(chain.args.toTypedArray())
     }
     return try {
-        val satCount = config.optInt("satellite_count", 20)
+        val satCount = config.optInt("satellite_count", 20).coerceIn(4, 32)
         val enableJitter = config.optBoolean("enable_jitter", true)
         val sv = GnssFastMockEngine.buildLegacySvArrays(satCount, enableJitter)
         val outArgs = chain.args.toTypedArray()
@@ -2280,36 +2643,7 @@ internal fun LocationHooker.hookGnssNmeaDispatch(classLoader: ClassLoader) {
             if (Modifier.isAbstract(m.modifiers) || m.isSynthetic) continue
             try {
                 XposedHelpers.hookAllMethods(clazz, m.name) { chain, _ ->
-                    val config = readConfig()
-                    if (config == null || !config.optBoolean("active", false)) {
-                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
-                    }
-                    try {
-                        val outArgs = chain.args.toTypedArray()
-                        var rewritten = false
-                        for (i in outArgs.indices) {
-                            val sentence = outArgs[i] as? String ?: continue
-                            if (!sentence.startsWith("$")) continue
-                            outArgs[i] = rewriteSystemNmeaSentence(sentence, config)
-                            rewritten = true
-                        }
-                        if (rewritten && !gnssNmeaRewriteLogged.getAndSet(true)) {
-                            logLoc("[SysLoc] NMEA dispatch rewrite active: ${clazz.simpleName}.${m.name} (${m.parameterCount} params)")
-                        }
-                        return@hookAllMethods chain.proceed(outArgs)
-                    } catch (t: Throwable) {
-                        logLoc("[SysLoc] NMEA dispatch rewrite failed: $t")
-                        // 兜底也不能透传真实报文：全部 NMEA 句整句置空后再放行
-                        val blanked = chain.args.toTypedArray()
-                        for (i in blanked.indices) {
-                            val s = blanked[i] as? String ?: continue
-                            if (!s.startsWith("$")) continue
-                            blanked[i] = NmeaRewrite.blankGenericSentence(
-                                s.removePrefix("$").substringBefore("*").split(",")
-                            ) ?: ""
-                        }
-                        return@hookAllMethods chain.proceed(blanked)
-                    }
+                    rewriteNmeaDispatchChain(chain, clazz.simpleName, m.name)
                 }
                 hookedMethods++
                 logLoc("[SysLoc] GnssNmea dispatch hooked: ${clazz.name}.${m.name} (${m.parameterCount} params)")
@@ -2321,8 +2655,141 @@ internal fun LocationHooker.hookGnssNmeaDispatch(classLoader: ClassLoader) {
     if (hookedMethods > 0) {
         logLoc("[SysLoc] hookGnssNmeaDispatch done: hookedMethods=$hookedMethods")
     } else {
-        logLoc("[SysLoc] hookGnssNmeaDispatch: no onNmeaReceived/handleNmeaMessage found in ${candidates.joinToString()}")
+        // 候选全落空时的实例挖掘兜底（与 hookGnssSvStatusDispatch 的 else 分支同构）：
+        // GNSS_NMEA_DISPATCH 候选仅 AospVendor 定义、各 OEM profile 均无定制候选，老版本/OEM
+        // 把扇出挂在非候选类上时这里 hook 不到，真实 NMEA（RMC/GGA 含真实坐标）会原样发给
+        // 未勾选 App——违背"改写不了也绝不透传真实内容"的设计前提
+        val dug = digAndHookNmeaDispatchInstances(classLoader, candidates)
+        if (dug > 0) {
+            logLoc("[SysLoc] hookGnssNmeaDispatch done via instance fields: hookedMethods=$hookedMethods, dug=$dug")
+        } else {
+            logLoc("[SysLoc] hookGnssNmeaDispatch: no onNmeaReceived/handleNmeaMessage found in ${candidates.joinToString()}")
+        }
     }
+}
+
+/**
+ * NMEA 扇出 hook 体（候选类挂载与实例挖掘共用同一条重写路径）：
+ * 按句改写为模拟口径，重写本身抛异常时全部 NMEA 句整句置空兜底——任何路径都不把真实
+ * 报文放进系统派发链。扇出入口拿不到接收者包名上下文，rewriteSystemNmeaSentence
+ * 维持默认坐标系。
+ */
+private fun LocationHooker.rewriteNmeaDispatchChain(
+    chain: io.github.libxposed.api.XposedInterface.Chain,
+    tag: String,
+    methodName: String
+): Any? {
+    val config = readConfig()
+    if (config == null || !config.optBoolean("active", false)) {
+        return chain.proceed(chain.args.toTypedArray())
+    }
+    return try {
+        val outArgs = chain.args.toTypedArray()
+        var rewritten = false
+        for (i in outArgs.indices) {
+            val sentence = outArgs[i] as? String ?: continue
+            if (!sentence.startsWith("$")) continue
+            outArgs[i] = rewriteSystemNmeaSentence(sentence, config)
+            rewritten = true
+        }
+        if (rewritten && !gnssNmeaRewriteLogged.getAndSet(true)) {
+            logLoc("[SysLoc] NMEA dispatch rewrite active: $tag.$methodName (${outArgs.size} args)")
+        }
+        chain.proceed(outArgs)
+    } catch (t: Throwable) {
+        logLoc("[SysLoc] NMEA dispatch rewrite failed: $t")
+        // 兜底也不能透传真实报文：全部 NMEA 句整句置空后再放行
+        val blanked = chain.args.toTypedArray()
+        for (i in blanked.indices) {
+            val s = blanked[i] as? String ?: continue
+            if (!s.startsWith("$")) continue
+            blanked[i] = NmeaRewrite.blankGenericSentence(
+                s.removePrefix("$").substringBefore("*").split(",")
+            ) ?: ""
+        }
+        chain.proceed(blanked)
+    }
+}
+
+/**
+ * NMEA 派发候选全落空时的实例挖掘兜底（digAndHookSvDispatchInstances 的 NMEA 同构）：
+ * 从 LocalServices.sLocalServiceObjects（类名含 gnss 一并挖）与 ServiceManager.sCache 的
+ * location/gnss 服务实例出发，沿字段链递归（深度≤3、visited 去重）找到
+ * onNmeaReceived/handleNmeaMessage 的持有者（GnssNmeaProvider / GnssListenerMultiplexer
+ * 类形态）并 hook。字段过滤在 SV 的 GnssStatus/GnssListener/SvStatus/mGnss* 基础上增加
+ * Nmea/Multiplexer 匹配——mGnssNmeaProvider 由既有 mGnss* 前缀规则即可命中。
+ */
+private fun LocationHooker.digAndHookNmeaDispatchInstances(classLoader: ClassLoader, candidates: List<String>): Int {
+    var hooked = 0
+    val wanted = candidates.toSet()
+    val instances = ArrayList<Any>()
+    // 服务实例来源 1：LocalServices（键不确定是候选类还是包装类，类名含 gnss 一并挖）
+    runCatching {
+        val lsClass = XposedHelpers.findClassIfExists("com.android.server.LocalServices", classLoader)
+        val map = lsClass?.let { XposedHelpers.getStaticObjectField(it, "sLocalServiceObjects") as? Map<*, *> }
+        map?.entries?.forEach { entry ->
+            val keyClass = entry.key as? Class<*>
+            val svc = entry.value ?: return@forEach
+            val kn = keyClass?.name ?: ""
+            if (kn in wanted || kn.contains("gnss", ignoreCase = true) ||
+                svc.javaClass.name in wanted || svc.javaClass.name.contains("gnss", ignoreCase = true)
+            ) instances.add(svc)
+        }
+    }
+    // 服务实例来源 2：ServiceManager 已注册的 location/gnss 服务对象（GnssManagerService
+    // 可能不在 LocalServices，而由 LocationManagerService 的 mGnssManagerService 字段持有）
+    runCatching {
+        val smClass = XposedHelpers.findClassIfExists("android.os.ServiceManager", classLoader)
+        val cache = smClass?.let { XposedHelpers.getStaticObjectField(it, "sCache") as? Map<*, *> }
+        cache?.forEach { (name, svc) ->
+            if (name == "location" || name == "gnss") svc?.let { instances.add(it) }
+        }
+    }
+    if (instances.isEmpty()) return 0
+
+    val visited = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Any, Boolean>())
+    fun dig(obj: Any?, depth: Int) {
+        if (obj == null || depth > 3 || !visited.add(obj)) return
+        val cl = obj.javaClass
+        // 1) 对象自身持有 NMEA 扇出方法 → hook（异常路径整句置空兜底，与候选挂载一致）
+        try {
+            val names = cl.declaredMethods.filter {
+                (it.name == "onNmeaReceived" || it.name == "handleNmeaMessage") &&
+                        !Modifier.isAbstract(it.modifiers) && !it.isSynthetic
+            }.map { it.name }.distinct()
+            if (names.isNotEmpty() && hookedCallbackClasses.putIfAbsent(cl, true) == null) {
+                for (methodName in names) {
+                    XposedHelpers.hookAllMethods(cl, methodName) { chain, _ ->
+                        rewriteNmeaDispatchChain(chain, cl.simpleName, methodName)
+                    }
+                }
+                // 挖出来的派发类不在候选名单里，登记到组件名下，状态页才能显示已挂载方法
+                HookStatus.linkClassToComponent(SystemComponent.GNSS_NMEA_DISPATCH, cl.name)
+                hooked++
+                logLoc("[SysLoc] NMEA dispatch hooked (dug): ${cl.name}.${names.joinToString("/")}")
+            }
+        } catch (_: Throwable) {}
+        // 2) 递归挖 GNSS/NMEA 相关字段
+        try {
+            for (f in cl.declaredFields) {
+                val fn = f.name
+                val isGnssField = fn.contains("GnssStatus") || fn.contains("GnssListener") ||
+                        fn.contains("SvStatus") || fn.contains("Nmea") || fn.contains("Multiplexer") ||
+                        (fn.startsWith("mGnss") && !fn.contains("Native"))
+                if (!isGnssField) continue
+                f.isAccessible = true
+                val v = f.get(obj) ?: continue
+                if (v.javaClass.isPrimitive) continue
+                if (v is Collection<*>) {
+                    for (e in v) dig(e, depth + 1)
+                } else if (v.javaClass.name.startsWith("com.android.server.location")) {
+                    dig(v, depth + 1)
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+    for (svc in instances) dig(svc, 0)
+    return hooked
 }
 
 /**
@@ -2331,7 +2798,17 @@ internal fun LocationHooker.hookGnssNmeaDispatch(classLoader: ClassLoader) {
  * GSV 清空卫星行（保留句结构）→ 同类型合成句（与心跳 buildMockNmeaSentences 同源）→ 整句置空。
  * 任何路径都不把真实坐标 / 真实星历放进系统派发链。
  */
-private fun LocationHooker.rewriteSystemNmeaSentence(sentence: String, config: JSONObject): String {
+/**
+ * [packageName]：接收者包名。拿得到接收者包名的调用点传入，改写结果与该接收者的坐标系
+ * 同源（B39-X1 配套）；系统派发扇出入口没有包名上下文，维持默认即可。spoofNmeaMessage
+ * 尚无 packageName 形参（NmeaSpoofing.kt 不在本批清单内，配套改动由其归属批次处理），
+ * packageName 当前只影响合成句兜底路径。
+ */
+private fun LocationHooker.rewriteSystemNmeaSentence(
+    sentence: String,
+    config: JSONObject,
+    packageName: String? = null
+): String {
     val fields = sentence.removePrefix("$").substringBefore("*").split(",")
     val type = fields.firstOrNull() ?: ""
     val spoofed = try {
@@ -2342,8 +2819,8 @@ private fun LocationHooker.rewriteSystemNmeaSentence(sentence: String, config: J
     }
     if (spoofed != null) return spoofed
     return try {
-        NmeaRewrite.blankGsvSentence(fields, config.optInt("satellite_count", 20))
-            ?: syntheticNmeaFallback(type, config)
+        NmeaRewrite.blankGsvSentence(fields, config.optInt("satellite_count", 20).coerceIn(4, 32))
+            ?: syntheticNmeaFallback(type, config, packageName)
             ?: NmeaRewrite.blankGenericSentence(fields)
             ?: ""
     } catch (t: Throwable) {
@@ -2353,10 +2830,10 @@ private fun LocationHooker.rewriteSystemNmeaSentence(sentence: String, config: J
 }
 
 /** 同类型合成句兜底：从心跳的报文构造器取同句型的模拟句（RMC/GGA/GLL）。 */
-private fun LocationHooker.syntheticNmeaFallback(type: String, config: JSONObject): String? {
+private fun LocationHooker.syntheticNmeaFallback(type: String, config: JSONObject, packageName: String? = null): String? {
     val wanted = type.uppercase().takeLast(3)
     if (wanted != "RMC" && wanted != "GGA" && wanted != "GLL") return null
-    val motion = getCurrentSpoofedMotion("WGS-84") ?: return null
+    val motion = getCurrentSpoofedMotion("WGS-84", packageName) ?: return null
     val sentences = buildMockNmeaSentences(
         motion,
         RouteEngine.realisticAltitude(config, effectiveSessionNow(config)),

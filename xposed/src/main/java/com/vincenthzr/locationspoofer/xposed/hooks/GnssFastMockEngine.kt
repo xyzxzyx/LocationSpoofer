@@ -311,13 +311,21 @@ object GnssFastMockEngine {
                     cachedGnssCount = count
                     return newStatus
                 } catch (e: Throwable) {
-                    XposedBridge.log("[GnssFastMockEngine] Builder build failed: $e")
+                    logGnssStatusFailureThrottled("Builder build failed", e)
                 }
             }
 
             // 方案 B: Android 7~10 字段直接写入（无 Builder 的老设备；写入目标由调用方显式提供，
-            // 新 ROM 传 null 直接跳过——绝不改写系统共享的真实对象）
-            if (fallbackOriginalObj != null && holder.countField != null && holder.svidWithFlagsField != null) {
+            // 新 ROM 传 null 直接跳过——绝不改写系统共享的真实对象）。
+            // 前置校验全部必需字段句柄解析成功：OEM ROM 字段名漂移时任一 null 整体放弃走抑制路径，
+            // 防止 mSvCount 与数组长度不一致导致目标 App ArrayIndexOutOfBoundsException（B38-F4）
+            if (fallbackOriginalObj != null &&
+                holder.countField != null &&
+                holder.svidWithFlagsField != null &&
+                holder.cn0DbHzField != null &&
+                holder.elevationsField != null &&
+                holder.azimuthsField != null
+            ) {
                 try {
                     val cn0DbHzs = FloatArray(count)
                     val elevations = FloatArray(count)
@@ -345,20 +353,42 @@ object GnssFastMockEngine {
                         svidWithFlags[i] = packSvidWithFlags(row.svid, row.constellation, flags)
                     }
 
-                    holder.countField!!.setInt(fallbackOriginalObj, count)
+                    // 写入前自检（B38-F4）：mSvCount 将写入的 count 必须与模板行数、全部数组严格同长，
+                    // 任一不符即放弃写入走抑制路径（一个字段都不动）——防 ROM 字段漂移/模板缩水时
+                    // 目标 App 按 mSvCount 读 getCn0DbHz/getElevation 等越界崩溃
+                    if (rows.size != count ||
+                        svidWithFlags.size != count ||
+                        cn0DbHzs.size != count ||
+                        elevations.size != count ||
+                        azimuths.size != count ||
+                        carrierFreqs.size != count ||
+                        basebandCn0s.size != count
+                    ) {
+                        logGnssStatusFailureThrottled(
+                            "Plan-B self-check failed: count=$count rows=${rows.size}, aborting field write"
+                        )
+                        return null
+                    }
+
+                    // 可选字段（carrierFreqs/basebandCn0s）按 API 决定写入与否，但 count 与各已写数组
+                    // 必须同长：自检通过后先写全部数组、最后写 count（B38-F4）
+                    holder.cn0DbHzField!!.set(fallbackOriginalObj, cn0DbHzs)
+                    holder.elevationsField!!.set(fallbackOriginalObj, elevations)
+                    holder.azimuthsField!!.set(fallbackOriginalObj, azimuths)
                     holder.svidWithFlagsField!!.set(fallbackOriginalObj, svidWithFlags)
-                    holder.cn0DbHzField?.set(fallbackOriginalObj, cn0DbHzs)
-                    holder.elevationsField?.set(fallbackOriginalObj, elevations)
-                    holder.azimuthsField?.set(fallbackOriginalObj, azimuths)
-                    holder.carrierFrequenciesField?.set(fallbackOriginalObj, carrierFreqs)
-                    holder.basebandCn0DbHzsField?.set(fallbackOriginalObj, basebandCn0s)
+                    if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        holder.carrierFrequenciesField?.set(fallbackOriginalObj, carrierFreqs)
+                        holder.basebandCn0DbHzsField?.set(fallbackOriginalObj, basebandCn0s)
+                    }
+                    // 自检已通过：count 与各数组严格同长，最后写 mSvCount（B38-F4）
+                    holder.countField!!.setInt(fallbackOriginalObj, count)
 
                     cachedGnssStatusObj = fallbackOriginalObj
                     lastGnssStatusTimeMs = now
                     cachedGnssCount = count
                     return fallbackOriginalObj
                 } catch (e: Throwable) {
-                    XposedBridge.log("[GnssFastMockEngine] Fallback field injection failed: $e")
+                    logGnssStatusFailureThrottled("Fallback field injection failed", e)
                 }
             }
         }
@@ -367,10 +397,8 @@ object GnssFastMockEngine {
         return null
     }
 
-    /**
-     * 极速获取或创建 GpsSatellite 列表 (适配旧版 GpsStatus.getSatellites() / DevCheck)
-     */
-    fun getOrCreateSpoofedGpsSatellites(classLoader: ClassLoader, targetCount: Int): Iterable<Any> {
+    /** 极速获取或创建 GpsSatellite 列表 (适配旧版 GpsStatus.getSatellites() / DevCheck)；[enableJitter] 与 GnssStatus 路径同口径（B38-F2） */
+    fun getOrCreateSpoofedGpsSatellites(classLoader: ClassLoader, targetCount: Int, enableJitter: Boolean = true): Iterable<Any> {
         val now = System.currentTimeMillis()
         val count = targetCount.coerceIn(4, GnssConstellationTable.MAX_SATELLITES)
 
@@ -390,7 +418,7 @@ object GnssFastMockEngine {
             }
 
             val timeStep = (now / 1000L)
-            val rows = GnssConstellationTable.svRows(count, timeStep, true)
+            val rows = GnssConstellationTable.svRows(count, timeStep, enableJitter)
             val list = ArrayList<Any>(rows.size)
 
             try {
@@ -412,8 +440,36 @@ object GnssFastMockEngine {
                 cachedGpsSatCount = count
                 return list
             } catch (e: Throwable) {
-                XposedBridge.log("[GnssFastMockEngine] createSpoofedGpsSatellites failed: $e")
+                logGpsSatellitesFailureOnce(e)
                 return emptyList()
+            }
+        }
+    }
+
+    /** 失败日志一次性标记：连续失败只打第一条，避免每秒刷屏 system log（B38-F5） */
+    @Volatile private var lastGpsSatellitesFailureLogAt = 0L
+    private fun logGpsSatellitesFailureOnce(e: Throwable) {
+        val now = System.currentTimeMillis()
+        if (now - lastGpsSatellitesFailureLogAt >= 5_000L) {
+            lastGpsSatellitesFailureLogAt = now
+            XposedBridge.log("[GnssFastMockEngine] createSpoofedGpsSatellites failed: $e")
+        }
+    }
+
+    /**
+     * GnssStatus 构造失败日志节流（FIXES 2026-11-16）：候选全失败机型上每秒回调都会触发
+     * Builder build / Plan-B / Fallback 注入失败，原样逐条打印会把 system log 刷满——
+     * 同一口径 5 秒最多输出一条，与 [logGpsSatellitesFailureOnce] 共用独立时间戳。
+     */
+    @Volatile private var lastGnssStatusFailureLogAt = 0L
+    private fun logGnssStatusFailureThrottled(what: String, e: Throwable? = null) {
+        val now = System.currentTimeMillis()
+        if (now - lastGnssStatusFailureLogAt >= 5_000L) {
+            lastGnssStatusFailureLogAt = now
+            if (e != null) {
+                XposedBridge.log("[GnssFastMockEngine] $what: $e")
+            } else {
+                XposedBridge.log("[GnssFastMockEngine] $what")
             }
         }
     }

@@ -319,7 +319,11 @@ private fun LocationHooker.ensureScannerCallbackHooked(callback: Any) {
                 val config = readConfig()
                 val info = binder?.let { activeBleScanners[it] }
                 val isTarget = config != null && info != null && info.isStillTarget(config)
-                if (syntheticBleDelivery.current != true && isTarget && config != null && config.optBoolean("active", false) && config.optBoolean("mock_bluetooth", true)) {
+                // 吞真实扫描结果加"bluetooth_json 非空"前置条件（B40-F3）：
+                // 与派发路径 :289-290 同一口径——mock 开启但未配信标时目标 App 的 BLE
+                // 全黑洞本身就是可检测特征，改为透传真实扫描
+                val hasBeacons = config?.optJSONArray("bluetooth_json")?.length() ?: 0 > 0
+                if (syntheticBleDelivery.current != true && isTarget && hasBeacons && config != null && config.optBoolean("active", false) && config.optBoolean("mock_bluetooth", true)) {
                     // 阻止真实物理硬件扫描到的外部蓝牙设备特征泄漏给目标应用
                     return@hookAllMethods null
                 }

@@ -10,8 +10,11 @@ import kotlin.math.ceil
  * GGA/GnssStatus 口径互相矛盾。system_server 心跳构造的 GSA/GSV 也是另一套硬编码口径。
  *
  * 这里提供同一套纯字符串逻辑（数据源统一到 [GnssConstellationTable]）：
- * - [gsaSentence] / [gsvSentences]：system_server 心跳按 satellite_count 构造完整句集；
+ * - [gsaSentences] / [gsvSentences]：system_server 心跳按 satellite_count 构造完整句集
+ *   （GSA 每星座一句，全部句 PRN 总数 == satellite_count，与 GGA 第 8 字段 /
+ *   GnssStatus usedInFix 对齐，B39-F2/B47-X1）；
  * - [rewriteGsa] / [rewriteGsv]：App 进程对真实到达的句子就地改写，结构保留、内容换模拟口径；
+ *   GSA 按句首 talker 只填对应星座的编号域，模拟星座之外的 talker 清空卫星槽、仅写模拟 DOP；
  *   GSV 句序超出模拟星历时整句丢弃（返回 false），绝不透传真实星历。
  *
  * 纯 Kotlin、无 Android 依赖，由 NmeaRewriteTest 覆盖。
@@ -29,25 +32,44 @@ internal object NmeaRewrite {
         return "%02X".format(value)
     }
 
-    /** GSA 里"使用中"的 PRN 列表：前 min(count, 12) 颗，GLONASS 按 svid+64 编号 */
-    fun usedPrns(count: Int): List<Int> =
-        GnssConstellationTable.svRows(count.coerceIn(4, 32), 0L, false)
-            .take(12)
-            .map { GnssConstellationTable.nmeaPrn(it.svid, it.constellation) }
-
-    /** `$GPGSA,A,3,<12 个 PRN 槽>,PDOP,HDOP,VDOP` */
-    fun gsaSentence(count: Int): String {
-        val prns = usedPrns(count)
-        val slots = (0 until 12).map { i ->
-            prns.getOrNull(i)?.let { "%02d".format(it) } ?: ""
+    /**
+     * 按星座分组输出完整 GSA 句集（与 [gsvSentences] 同构，B39-F2/B47-X1）：真实芯片的单句
+     * GSA 混装各星座 PRN（GP 前缀 + BD/GL 卫星），接收方按 talker 解析会丢星。这里对
+     * [GnssConstellationTable.svRows] 按 constellation 分组、每组一句 $<talker>GSA（talker 用
+     * [GnssConstellationTable.talker]，出站北斗为标准 GB），句内 12 槽只填该星座行的 PRN——
+     * 星座内 svid 各自 1~8 唯一、GLONASS 按 svid+64 编号，句内重复 PRN 自然消除；
+     * 全部 GSA 句 PRN 总数 == satellite_count（与 GGA 第 8 字段 / GnssStatus usedInFix 对齐）。
+     */
+    fun gsaSentences(count: Int): List<String> {
+        val rows = GnssConstellationTable.svRows(count, 0L, false)
+        val byConstellation = rows.groupBy { it.constellation }
+        val out = mutableListOf<String>()
+        for (constellation in intArrayOf(
+            GnssConstellationTable.GPS,
+            GnssConstellationTable.BDS,
+            GnssConstellationTable.GLONASS,
+            GnssConstellationTable.GALILEO
+        )) {
+            val group = byConstellation[constellation] ?: continue
+            out.add(gsaSentence(constellation, group))
         }
-        val body = "GPGSA,A,3," + slots.joinToString(",") + ",$PDOP,$HDOP,$VDOP"
+        return out
+    }
+
+    /** `$<talker>GSA,A,3,<该星座 PRN 槽>,PDOP,HDOP,VDOP`（12 槽只填本星座 PRN） */
+    private fun gsaSentence(constellation: Int, rows: List<GnssConstellationTable.SvRow>): String {
+        val slots = (0 until 12).map { i ->
+            rows.getOrNull(i)?.let { "%02d".format(GnssConstellationTable.nmeaPrn(it.svid, it.constellation)) } ?: ""
+        }
+        val body = GnssConstellationTable.talker(constellation) + "GSA,A,3," +
+                slots.joinToString(",") + ",$PDOP,$HDOP,$VDOP"
         return "\$$body*${checksum(body)}"
     }
 
-    /** 按星座分组输出完整 GSV 句集，星座顺序与 GnssStatus 模板一致（GPS → BDS → GLONASS → Galileo） */
-    fun gsvSentences(count: Int, timeStepSec: Long): List<String> {
-        val rows = GnssConstellationTable.svRows(count, timeStepSec, true)
+    /** 按星座分组输出完整 GSV 句集，星座顺序与 GnssStatus 模板一致（GPS → BDS → GLONASS → Galileo）；
+     *  [enableJitter] 与 GnssStatus/GpsSatellite 通道同口径（B38-F2）：enable_jitter=false 时各通道 CN0 一致 */
+    fun gsvSentences(count: Int, timeStepSec: Long, enableJitter: Boolean = true): List<String> {
+        val rows = GnssConstellationTable.svRows(count, timeStepSec, enableJitter)
         val out = mutableListOf<String>()
         val byConstellation = rows.groupBy { it.constellation }
         for (constellation in intArrayOf(
@@ -67,30 +89,57 @@ internal object NmeaRewrite {
     }
 
     /**
-     * 就地改写一句真实 GSA：fix 类型 3、PRN 列表与 DOP 换成模拟口径，字段不足时补齐。
+     * 就地改写一句真实 GSA：fix 类型 3、PRN 列表与 DOP 换成模拟口径，字段不足时补齐（B39-F2/B47-X1）。
+     * 按 talker 取对应星座的模拟行填充 12 槽——GP/GN 按 GPS 口径（GN 是混合句，无法区分星座，
+     * 统一按 GPS 填，接收方按 talker 解析不丢星）；其他星座 talker 只填各自编号域。
+     * 永不返回 false：模拟星座之外的 talker（QZ/IR/未知，含 GB 之外的历史扩展）保留句结构、
+     * 清空全部卫星槽并写模拟 DOP（与 blankGsvSentence 的系统派发兜底同口径）——App 进程
+     * fail-open 路径（NmeaSpoofing modified=false 原样返回）与系统派发链都不得残留真实星历。
      */
     fun rewriteGsa(fields: MutableList<String>, count: Int): Boolean {
+        val talker = fields.getOrNull(0)?.removePrefix("$")?.dropLast(3) ?: ""
+        // GN 是各星座混装的混合句，无法按星座拆分，统一按 GPS 口径填充
+        val constellation = if (talker.equals("GN", ignoreCase = true)) {
+            GnssConstellationTable.GPS
+        } else {
+            GnssConstellationTable.talkerConstellation(talker)
+        }
+        // 该星座的模拟行（talker 不在模拟星座集时 constellation=null → 卫星槽全空）
+        val rows = constellation?.let { c ->
+            GnssConstellationTable.svRows(count.coerceIn(4, GnssConstellationTable.MAX_SATELLITES), 0L, false)
+                .filter { it.constellation == c }
+        } ?: emptyList()
         ensureSize(fields, 18)
-        val prns = usedPrns(count)
         fields[1] = "A"
         fields[2] = "3"
         for (i in 0 until 12) {
-            fields[3 + i] = prns.getOrNull(i)?.let { "%02d".format(it) } ?: ""
+            fields[3 + i] = rows.getOrNull(i)?.let { "%02d".format(GnssConstellationTable.nmeaPrn(it.svid, it.constellation)) } ?: ""
         }
         fields[15] = PDOP
         fields[16] = HDOP
         fields[17] = VDOP
+        // 固定 18 列：真实星历的尾部字段（可能带信号 ID 扩展列）不再泄漏（B47-F2/B39-F7）
+        while (fields.size > 18) fields.removeAt(fields.size - 1)
         return true
     }
 
     /**
      * 就地改写一句真实 GSV：talker 决定星座，行内容换成模拟星历；total/seq 保留结构、
      * total 换成模拟口径。返回 false 表示该句应整句丢弃（句序超出模拟星历 / 非模拟星座）。
+     * [enableJitter] 与 GnssStatus/GpsSatellite 通道同口径（B38-F2）：enable_jitter=false 时各通道 CN0 一致。
+     * 改写后把 fields 截断/清空到标准 20 字段（B47-F2/B39-F7）：真实星历尾部
+     * （信号 ID、扩展列）不再泄漏。
      */
-    fun rewriteGsv(type: String, fields: MutableList<String>, count: Int, timeStepSec: Long): Boolean {
+    fun rewriteGsv(
+        type: String,
+        fields: MutableList<String>,
+        count: Int,
+        timeStepSec: Long,
+        enableJitter: Boolean = true
+    ): Boolean {
         val talker = type.removePrefix("$").dropLast(3)
         val constellation = GnssConstellationTable.talkerConstellation(talker) ?: return false
-        val rows = GnssConstellationTable.svRows(count, timeStepSec, true)
+        val rows = GnssConstellationTable.svRows(count, timeStepSec, enableJitter)
             .filter { it.constellation == constellation }
         if (rows.isEmpty()) return false
         val total = ceil(rows.size / 4.0).toInt()
@@ -114,6 +163,10 @@ internal object NmeaRewrite {
                 setField(fields, base + 3, "%02d".format(row.cn0.toInt()))
             }
         }
+        // 固定截断到标准 20 字段（B47-F2/B39-F7）：talker + total/seq/inView + 4×4 卫星字段
+        // = 4 + 16 = 20。index 19 是第 4 行的 CN0 槽：满 4 行时保持模拟 CN0（不得覆盖成伪
+        // signalID），缺行时保持空字段——尾部真实内容（signalID / 扩展列）一律截断不外带
+        while (fields.size > 20) fields.removeAt(fields.size - 1)
         return true
     }
 

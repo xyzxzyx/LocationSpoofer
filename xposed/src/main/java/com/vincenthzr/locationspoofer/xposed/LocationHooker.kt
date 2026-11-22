@@ -44,6 +44,8 @@ class LocationHooker : XposedModule() {
     }
 
     internal val nmeaTimers = ConcurrentHashMap<Any, java.util.Timer>()
+    /** addNmeaListener 时记录 original → proxy；removeNmeaListener 据此还原才能真正注销（B39-F1） */
+    internal val nmeaProxyByOriginal = ConcurrentHashMap<Any, Any>()
     internal val bleScanTimers = ConcurrentHashMap<Any, java.util.Timer>()
     internal val hookedCallbackClasses = ConcurrentHashMap<Class<*>, Boolean>()
 
@@ -74,6 +76,10 @@ class LocationHooker : XposedModule() {
     internal val capturedLocationListeners = CopyOnWriteArrayList<Any>()
     internal val capturedAMapListeners = CopyOnWriteArrayList<Any>()
     internal val capturedBaiduListeners = CopyOnWriteArrayList<Any>()
+    /** 目标 App 最近一次为定位 SDK 配置的坐标类型（BaiduMapHooker 从 LocationClientOption /
+     *  LocationClient.setCoorType 捕获；null=未捕获。主动推送分支据此决定 BD-09LL 角度 /
+     *  BD-09MC 墨卡托量纲，不再硬编码 bd09ll，B41-F2） */
+    @Volatile internal var capturedBaiduCoorType: String? = null
     internal val capturedTencentListeners = CopyOnWriteArrayList<Any>()
     internal val capturedFusedLocationCallbacks = CopyOnWriteArrayList<Any>()
 
@@ -200,8 +206,13 @@ class LocationHooker : XposedModule() {
         HookStatus.close()
         nmeaTimers.values.forEach { it.cancel() }
         nmeaTimers.clear()
-        bleScanTimers.values.forEach { it.cancel() }
-        bleScanTimers.clear()
+        // original→proxy 映射按 classloader 代次记录（B39-F1）：热重载后旧 original/proxy 实例
+        // 全部失效，残留条目会让 removeNmeaListener 把新代次的参数错还原成旧 proxy，
+        // 且旧 proxy 永远等不到对应的 remove 而泄漏——随 nmeaTimers 一并清空
+        nmeaProxyByOriginal.clear()
+        // bleScanTimers 的 cancel/clear 与 dispatcher 的 remove→cancel→put 同一把 bleTimerLock
+        // （B41-F9）：持锁清空，避免与 startBleTimer/startOldLeScanTimer 交错产生漏 cancel 的孤儿定时器
+        clearBleTimersForReload()
         clearSystemLocationReloadState()
         clearSystemBleReloadState()
         SensorStepHooker.clearReloadState()
@@ -220,6 +231,22 @@ class LocationHooker : XposedModule() {
             // First upgrade from older versions has no saved state. Recover the already-running
             // host through its Application / system service, not module-instance fields.
             resolveHost = { resolveRunningHost(param) },
+            // B46-F1：swap 先于摘钩——新一代注册路径在收集窗口内重放（此时旧钩仍在位，新注册
+            // 只登记不落地），随后 HookSwap.swapAll 经 replaceHook 把新拦截器原子替换到仍在注册
+            // 的旧 handle 上；全程无"无人值守"窗口。swap 之后 removeOldHooks 只是幂等簿记，
+            // install 只做状态恢复与非钩子初始化（handleLoadPackage 因 environmentHooksInstalled/
+            // systemHooksInstalled 守卫只做 readConfig 短路，不会叠加第二层拦截链）。
+            swap = { host ->
+                HookSwap.beginCollect()
+                try {
+                    // 在新一代实例上重放注册路径：本代实例字段（environmentHooksInstalled 等）
+                    // 初始为 false，会完整走一遍注册；所有注册点经 XposedHelpers 汇入 HookSwap，
+                    // 静默并桥。Swap 时旧 handle 仍全部在注册（removeOldHooks 尚未执行）。
+                    handleLoadPackage(host.packageName, host.classLoader)
+                } finally {
+                    HookSwap.swapAll(param.oldHookHandles)
+                }
+            },
             removeOldHooks = { super.onHotReloaded(param) },
             install = { host ->
                 currentPackageName = host.packageName
@@ -498,8 +525,6 @@ class LocationHooker : XposedModule() {
             deploy("hookSystemConnectivityService") { hookSystemConnectivityService(classLoader) }
             deploy("hookSystemTelephonyRegistry") { hookSystemTelephonyRegistry(classLoader) }
             deploy("hookSystemAppOpsService") { hookSystemAppOpsService(classLoader) }
-            // 系统级步频兜底（重建的 v3 native 引擎）：无需把运动应用加入 LSPosed 作用域
-            deploy("hookSystemAccel") { SystemAccelHooker.onSystemServerReady(earlyCfg) }
         }
 
         if (isPhoneProcess) {
@@ -594,6 +619,10 @@ class LocationHooker : XposedModule() {
 
     @Volatile
     private var configReceiver: FrameworkConfigReceiver? = null
+
+    /** 远程配置单文件读取上限 16MB（B46-F1）：读取阶段即超限 → 抛 Exception 拒绝该快照 */
+    internal val maxRemoteConfigBytes = 16 * 1024 * 1024
+
     @Volatile private var configWorker: Thread? = null
     @Volatile private var isConfigWorkerStarted = false
     private val pollingLock = Any()
@@ -603,8 +632,23 @@ class LocationHooker : XposedModule() {
         configReceiver = FrameworkConfigReceiver(
             getPreferences = { getRemotePreferences(FrameworkConfigChannel.GROUP) },
             readFile = { name ->
-                ParcelFileDescriptor.AutoCloseInputStream(openRemoteFile(name))
-                    .bufferedReader(Charsets.UTF_8).use { it.readText() }
+                // 读取阶段即限流（B46-F1）：先把字节流截断在 16MB 以内再解码，
+                // 超限/读失败都抛 Exception，Receiver 会按快照失败重试，而不是整段载入拖爆内存
+                val bytes = ParcelFileDescriptor.AutoCloseInputStream(openRemoteFile(name)).use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                        if (out.size() > maxRemoteConfigBytes) {
+                            throw java.io.IOException("remote config '$name' exceeds 16MB limit")
+                        }
+                        if (n == 0) break
+                    }
+                    out.toByteArray()
+                }
+                String(bytes, Charsets.UTF_8)
             },
             onConfig = { snapshot ->
                 val config = normalizeConfig(snapshot.config)
@@ -672,21 +716,62 @@ class LocationHooker : XposedModule() {
                     // 后台定时器只读内存中的配置，不轮询配置文件
                     val worker = Thread {
                         val workerThread = Thread.currentThread()
+                        // 挂载重试退避（FIXES 2026-11-16）：候选全失败机型上每秒重扫 getAllStackTraces /
+                        // deepScan 会给 system_server 持续周期性加压、失败日志刷屏——挂载成功一轮即复位，
+                        // 连续失败时 sleep 逐轮拉长（10s → 20s → … → 60s 封顶）；注册入口 hook 有幂等
+                        // 护栏，退避只降低扫描与日志频率，不改变最终挂载结果
+                        var serviceHookRetryDelayMs = 10_000L
+                        val serviceHookMaxDelayMs = 60_000L
                         while (configWorker === workerThread && !workerThread.isInterrupted) {
                             try {
-                                Thread.sleep(1_000L)
+                                Thread.sleep(serviceHookRetryDelayMs)
                                 val newConfig = readConfig()
 
                                 // 若系统核心服务在初次加载时尚未初始化完成，在后台轮询线程中重试挂载，直至成功
                                 // isXxxProcess 标记只在 handleSystemProcess 里被置位，普通应用进程里这三个条件恒为 false
-                                if (isSystemServerProcess && !isWifiServiceHooked && currentClassLoader != null) {
-                                    try { hookSystemWifiService(currentClassLoader!!) } catch (t: Throwable) { XposedBridge.log("[SysWifi] Poller hookSystemWifiService error: $t") }
-                                }
-                                if (isPhoneProcessInstance && !isTelephonyServiceHooked && currentClassLoader != null) {
-                                    try { hookSystemTelephonyService(currentClassLoader!!) } catch (t: Throwable) { XposedBridge.log("[SysCell] Poller hookSystemTelephonyService error: $t") }
-                                }
-                                if (isBluetoothProcessInstance && !isBluetoothServiceHooked && currentClassLoader != null) {
-                                    try { hookSystemBluetoothService(currentClassLoader!!) } catch (t: Throwable) { XposedBridge.log("[SysBle] Poller hookSystemBluetoothService error: $t") }
+                                val serviceHooksAttempted = (
+                                    (isSystemServerProcess && !isWifiServiceHooked) ||
+                                        (isPhoneProcessInstance && !isTelephonyServiceHooked) ||
+                                        (isBluetoothProcessInstance && !isBluetoothServiceHooked)
+                                    ) && currentClassLoader != null
+                                if (serviceHooksAttempted) {
+                                    var allSucceeded = true
+                                    if (isSystemServerProcess && !isWifiServiceHooked && currentClassLoader != null) {
+                                        try {
+                                            hookSystemWifiService(currentClassLoader!!)
+                                            if (!isWifiServiceHooked) allSucceeded = false
+                                        } catch (t: Throwable) {
+                                            XposedBridge.log("[SysWifi] Poller hookSystemWifiService error: $t")
+                                            allSucceeded = false
+                                        }
+                                    }
+                                    if (isPhoneProcessInstance && !isTelephonyServiceHooked && currentClassLoader != null) {
+                                        try {
+                                            hookSystemTelephonyService(currentClassLoader!!)
+                                            if (!isTelephonyServiceHooked) allSucceeded = false
+                                        } catch (t: Throwable) {
+                                            XposedBridge.log("[SysCell] Poller hookSystemTelephonyService error: $t")
+                                            allSucceeded = false
+                                        }
+                                    }
+                                    if (isBluetoothProcessInstance && !isBluetoothServiceHooked && currentClassLoader != null) {
+                                        try {
+                                            hookSystemBluetoothService(currentClassLoader!!)
+                                            if (!isBluetoothServiceHooked) allSucceeded = false
+                                        } catch (t: Throwable) {
+                                            XposedBridge.log("[SysBle] Poller hookSystemBluetoothService error: $t")
+                                            allSucceeded = false
+                                        }
+                                    }
+                                    // 本轮有任何挂载点未成功 → 指数退避；全部成功 → 恢复 1 秒轮询
+                                    //（模拟停止撤回、运动推送等每秒职责不因挂载退避而延迟）
+                                    serviceHookRetryDelayMs = if (allSucceeded) {
+                                        1_000L
+                                    } else {
+                                        (serviceHookRetryDelayMs * 2).coerceAtMost(serviceHookMaxDelayMs)
+                                    }
+                                } else {
+                                    serviceHookRetryDelayMs = 1_000L
                                 }
 
                                 // 模拟停止后撤回目标进程的保活前台服务，不长期替目标 App 占用前台态
@@ -740,15 +825,6 @@ class LocationHooker : XposedModule() {
                                     val motion = RouteEngine.calculateCurrentPosition(newConfig, timeNow)
                                     lastSpoofedLat = motion.lat
                                     lastSpoofedLng = motion.lng
-
-                                    // 系统级步频兜底：把当前运动速度（门控）与配置推给 native 引擎。
-                                    // 首次安装在 system_server 最早期执行，此时 SensorService/
-                                    // libsensorservice.so 往往尚未就绪，未装上就随配置轮询重试
-                                    // （onSystemServerReady 幂等，内部 5 秒退避）
-                                    if (isSystemServerProcess) {
-                                        SystemAccelHooker.ensureInstalled(newConfig)
-                                        SystemAccelHooker.onMotionTick(motion.speed, newConfig)
-                                    }
 
                                     // 配置到达后补装保活提升 hook（模块加载时配置未到而跳过的目标进程）
                                     installKeepAlivePromotionHooksIfTarget(newConfig)
@@ -1038,6 +1114,18 @@ class LocationHooker : XposedModule() {
                                             val (baiduLat, baiduLng) = getAppTargetCoordinate(motion.lat, motion.lng, newConfig, "BD-09")
                                             // 一次抽样同时用于 lat/lng（见 AMap 分支的说明）
                                             val (baiduPushLat, baiduPushLng) = getJitteredLocation(baiduLat, baiduLng)
+                                            // 量纲跟随目标 App 已配置的 coorType（B41-F2）：捕获到 bd09mc 的 App
+                                            // （自绘地图、拿墨卡托米制坐标做像素定位）收到的是 BD-09MC 投影坐标，
+                                            // 其余（含未捕获到）仍是 BD-09LL 角度——与 BaiduMapHooker 四处回调注入
+                                            // 点的 resolveBaiduCoordSystem 判定口径一致，否则注入纬度 39.9 会被
+                                            // 当成"北偏 39.9 米"反算回 (0,0) 几内亚湾（历史遗留 bug 根因）
+                                            val (_, pushIsMercator) = resolveBaiduCoordSystem(capturedBaiduCoorType)
+                                            val (baiduPushCoordLat, baiduPushCoordLng) = if (pushIsMercator) {
+                                                bd09llToBd09mc(baiduPushLat, baiduPushLng)
+                                            } else {
+                                                baiduPushLat to baiduPushLng
+                                            }
+                                            val baiduPushCoorType = if (pushIsMercator) "bd09mc" else "bd09ll"
                                             val listenersToNotify = capturedBaiduListeners.toList()
                                             for (listener in listenersToNotify) {
                                                 try {
@@ -1052,22 +1140,28 @@ class LocationHooker : XposedModule() {
                                                     XposedHelpers.callMethod(
                                                         mockBDLoc,
                                                         "setLatitude",
-                                                        baiduPushLat
+                                                        baiduPushCoordLat
                                                     )
                                                     XposedHelpers.callMethod(
                                                         mockBDLoc,
                                                         "setLongitude",
-                                                        baiduPushLng
+                                                        baiduPushCoordLng
                                                     )
-                                                    try { XposedHelpers.setDoubleField(mockBDLoc, "mLatitude", baiduPushLat) } catch (_: Throwable) {}
-                                                    try { XposedHelpers.setDoubleField(mockBDLoc, "mLongitude", baiduPushLng) } catch (_: Throwable) {}
-                                                    try { XposedHelpers.callMethod(mockBDLoc, "setCoorType", "bd09ll") } catch (_: Throwable) {}
-                                                    try { XposedHelpers.setObjectField(mockBDLoc, "mCoorType", "bd09ll") } catch (_: Throwable) {}
+                                                    try { XposedHelpers.setDoubleField(mockBDLoc, "mLatitude", baiduPushCoordLat) } catch (_: Throwable) {}
+                                                    try { XposedHelpers.setDoubleField(mockBDLoc, "mLongitude", baiduPushCoordLng) } catch (_: Throwable) {}
+                                                    try { XposedHelpers.callMethod(mockBDLoc, "setCoorType", baiduPushCoorType) } catch (_: Throwable) {}
+                                                    try { XposedHelpers.setObjectField(mockBDLoc, "mCoorType", baiduPushCoorType) } catch (_: Throwable) {}
                                                     XposedHelpers.callMethod(mockBDLoc, "setRadius", pushAccuracy)
                                                     XposedHelpers.callMethod(mockBDLoc, "setSpeed", pushSpeed * 3.6f)
                                                     XposedHelpers.callMethod(mockBDLoc, "setDirection", pushBearing)
                                                     XposedHelpers.callMethod(mockBDLoc, "setLocType", 61)
-                                                    XposedHelpers.callMethod(mockBDLoc, "setSatelliteNumber", 20)
+                                                    // 与同一 dispatchBlock 内 AMap 分支（setSatellites/extras）及
+                                                    // :923 native listener extras 的 satellite_count 口径一致（coerceIn 4~32）
+                                                    XposedHelpers.callMethod(
+                                                        mockBDLoc,
+                                                        "setSatelliteNumber",
+                                                        newConfig.optInt("satellite_count", 20).coerceIn(4, 32)
+                                                    )
                                                     XposedHelpers.callMethod(mockBDLoc, "setGpsCheckStatus", 1)
                                                     try { XposedHelpers.callMethod(mockBDLoc, "setMockGps", 0) } catch (_: Throwable) {}
                                                     try { XposedHelpers.callMethod(mockBDLoc, "setTime", java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())) } catch (_: Throwable) {}

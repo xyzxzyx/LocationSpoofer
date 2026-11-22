@@ -20,6 +20,7 @@ import com.vincenthzr.locationspoofer.xposed.LocationHooker
 import com.vincenthzr.locationspoofer.xposed.utils.*
 import com.vincenthzr.locationspoofer.utils.RouteEngine
 import com.vincenthzr.locationspoofer.xposed.hooks.*
+import com.vincenthzr.locationspoofer.APP_PACKAGE_NAME
 import java.lang.reflect.*
 import kotlin.math.*
 import io.github.libxposed.api.*
@@ -47,8 +48,11 @@ import io.github.libxposed.api.*
  * 如果这里不区分、始终按角度量级的数字注入（比如纬度 39.9），这些 App 会把它当成
  * "距投影原点北偏 39.9 米"，反算回真实经纬度正好落在赤道与本初子午线交点——
  * 也就是"模拟定位被拉到几内亚湾"这个历史遗留 bug的根因。
+ *
+ * internal：LocationHooker 主动推送分支（BDLocationListener 主动构造 BDLocation）
+ * 与本文件四处注入点共用同一判定口径（B41-F2）。
  */
-private fun resolveBaiduCoordSystem(coorType: String?): Pair<String, Boolean> {
+internal fun resolveBaiduCoordSystem(coorType: String?): Pair<String, Boolean> {
     // 排查"被拉到几内亚湾"用：按 coorType 的取值限流打印，正常运行时每种取值最多 10 秒打一条，
     // 用来确认目标 App 的 BDLocation 实例实际报的 coorType 到底是什么，而不是靠猜。
     XposedBridge.logOpenCellIdEvery(
@@ -63,6 +67,23 @@ private fun resolveBaiduCoordSystem(coorType: String?): Pair<String, Boolean> {
     }
 }
 
+/**
+ * (defaultSys, isMercator) → 写回 BDLocation 的 coorType 标签（B45-X2）。
+ *
+ * 此前四处注入点无条件写 "bd09mc"/"bd09ll"：当目标 App 的 BDLocation 原生 coorType 是
+ * gcj02/wgs84 时，注入的坐标按同一坐标系解析（getCurrentSpoofedMotion(defaultSys)），
+ * 字段值是 GCJ/WGS 值，标签却谎报 bd09ll，getLatitude/getLongitude 再按 bd09ll→BD-09
+ * 解析一次就把 GCJ/WGS 值错当 BD-09 值，字段值、getter 返回值、标签三者互相矛盾
+ * （差 ~0.9km）。改为按 resolveBaiduCoordSystem 解析出的 defaultSys 映射回真实标签，
+ * 保证三者一致；getCoorType hook 只兜底空值、对合法标签原样放行，新标签可原样透传。
+ */
+internal fun baiduCoorTypeLabel(defaultSys: String, isMercator: Boolean): String = when {
+    isMercator -> "bd09mc"
+    defaultSys == "GCJ-02" -> "gcj02"
+    defaultSys == "WGS-84" -> "wgs84"
+    else -> "bd09ll"
+}
+
 internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
     val baiduLocClass = "com.baidu.location.BDLocation"
 
@@ -74,6 +95,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
             try {
                 XposedHelpers.hookAllConstructors(baiduClazz) { chain, constructor ->
                     val result = chain.proceed(chain.args.toTypedArray())
+                    // 自排除（B32-X2/B39-F12）：本应用自身构造的 BDLocation 保持真实值
+                    if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllConstructors result
                     val bdLoc = chain.thisObject
                     if (bdLoc != null) {
                         val config = readConfig()
@@ -95,7 +118,7 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                             try { XposedHelpers.setDoubleField(bdLoc, "mLongitude", injLng) } catch (_: Throwable) {}
                             try { XposedHelpers.setDoubleField(bdLoc, "latitude", injLat) } catch (_: Throwable) {}
                             try { XposedHelpers.setDoubleField(bdLoc, "longitude", injLng) } catch (_: Throwable) {}
-                            try { XposedHelpers.setObjectField(bdLoc, "mCoorType", if (isMercator) "bd09mc" else "bd09ll") } catch (_: Throwable) {}
+                            try { XposedHelpers.setObjectField(bdLoc, "mCoorType", baiduCoorTypeLabel(defaultSys, isMercator)) } catch (_: Throwable) {}
                             try { XposedHelpers.setIntField(bdLoc, "mLocType", 61) } catch (_: Throwable) {}
                             try { XposedHelpers.setIntField(bdLoc, "locType", 61) } catch (_: Throwable) {}
                         }
@@ -108,6 +131,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
         // 2. Getter 方法级拦截：BDLocation.getLatitude() / getLongitude() 强制返回标准度数
         XposedHelpers.hookAllMethods(baiduClazz, "getLatitude") { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+            if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
             val coorType = try {
                 XposedHelpers.callMethod(chain.thisObject!!, "getCoorType") as? String
             } catch (e: Throwable) {
@@ -123,6 +148,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
 
         XposedHelpers.hookAllMethods(baiduClazz, "getLongitude") { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+            if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
             val coorType = try {
                 XposedHelpers.callMethod(chain.thisObject!!, "getCoorType") as? String
             } catch (e: Throwable) {
@@ -142,6 +169,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
         try {
             XposedHelpers.hookAllMethods(baiduClazz, "getCoorType") { chain, method ->
                 var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
                     val currentCoor = result as? String
@@ -157,6 +186,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
         // getLocType -> 确保永远返回定位成功(GPS=61或网络=161)，避免百度地图触发兜底回拉
         XposedHelpers.hookAllMethods(baiduClazz, "getLocType") { chain, method ->
             var result = chain.proceed(chain.args.toTypedArray())
+            // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+            if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
             val config = readConfig()
             if (config != null && config.optBoolean("active", false)) {
                 val originalLocationType = result as? Int ?: 61
@@ -173,6 +204,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
         try {
             XposedHelpers.hookAllMethods(baiduClazz, "getRadius") { chain, method ->
                 var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
                     result = getJitteredAccuracy()
@@ -185,44 +218,86 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
         // getSpeed (km/h) & hasSpeed
         try {
             XposedHelpers.hookAllMethods(baiduClazz, "getSpeed") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
-                    val motion = RouteEngine.calculateCurrentPosition(config)
-                    motion.speed * 3.6f
-                } else chain.proceed(chain.args.toTypedArray())
+                    val motion = RouteEngine.calculateCurrentPosition(config, effectiveSessionNow(config))
+                    result = motion.speed * 3.6f
+                }
+                return@hookAllMethods result
             }
             XposedHelpers.hookAllMethods(baiduClazz, "hasSpeed") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
-                if (config != null && config.optBoolean("active", false)) true else chain.proceed(chain.args.toTypedArray())
+                if (config != null && config.optBoolean("active", false)) {
+                    result = true
+                }
+                return@hookAllMethods result
             }
             XposedHelpers.hookAllMethods(baiduClazz, "getDirection") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
-                    val motion = RouteEngine.calculateCurrentPosition(config)
-                    motion.bearing
-                } else chain.proceed(chain.args.toTypedArray())
+                    val motion = RouteEngine.calculateCurrentPosition(config, effectiveSessionNow(config))
+                    result = motion.bearing
+                }
+                return@hookAllMethods result
             }
             XposedHelpers.hookAllMethods(baiduClazz, "getGpsCheckStatus") { chain, _ ->
-                val config = readConfig()
-                if (config != null && config.optBoolean("active", false)) 1 else chain.proceed(chain.args.toTypedArray())
-            }
-            XposedHelpers.hookAllMethods(baiduClazz, "getGpsAccuracyStatus") { chain, _ ->
-                val config = readConfig()
-                if (config != null && config.optBoolean("active", false)) 1 else chain.proceed(chain.args.toTypedArray())
-            }
-            XposedHelpers.hookAllMethods(baiduClazz, "hasAddr") { chain, _ ->
-                val config = readConfig()
-                if (config != null && config.optBoolean("active", false)) true else chain.proceed(chain.args.toTypedArray())
-            }
-            XposedHelpers.hookAllMethods(baiduClazz, "hasAddress") { chain, _ ->
-                val config = readConfig()
-                if (config != null && config.optBoolean("active", false)) true else chain.proceed(chain.args.toTypedArray())
-            }
-            XposedHelpers.hookAllMethods(baiduClazz, "getTime") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
-                    java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-                } else chain.proceed(chain.args.toTypedArray())
+                    result = 1
+                }
+                return@hookAllMethods result
+            }
+            XposedHelpers.hookAllMethods(baiduClazz, "getGpsAccuracyStatus") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
+                val config = readConfig()
+                if (config != null && config.optBoolean("active", false)) {
+                    result = 1
+                }
+                return@hookAllMethods result
+            }
+            XposedHelpers.hookAllMethods(baiduClazz, "hasAddr") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
+                val config = readConfig()
+                if (config != null && config.optBoolean("active", false)) {
+                    result = true
+                }
+                return@hookAllMethods result
+            }
+            XposedHelpers.hookAllMethods(baiduClazz, "hasAddress") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
+                val config = readConfig()
+                if (config != null && config.optBoolean("active", false)) {
+                    result = true
+                }
+                return@hookAllMethods result
+            }
+            XposedHelpers.hookAllMethods(baiduClazz, "getTime") { chain, _ ->
+                var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
+                val config = readConfig()
+                if (config != null && config.optBoolean("active", false)) {
+                    result = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                }
+                return@hookAllMethods result
             }
         } catch (e: Throwable) { /* 忽略 */
         }
@@ -231,6 +306,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
         try {
             XposedHelpers.hookAllMethods(baiduClazz, "getMockGps") { chain, method ->
                 var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
                     result = 0
@@ -244,6 +321,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
         try {
             XposedHelpers.hookAllMethods(baiduClazz, "getSatelliteNumber") { chain, method ->
                 var result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
                     result = config.optInt("satellite_count", 20).coerceIn(4, 32)
@@ -273,6 +352,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
             XposedHelpers.findClassIfExists(listenerClassName, classLoader) ?: continue
         try {
             XposedHelpers.hookAllMethods(listenerClazz, "onReceiveLocation") { chain, method ->
+                // 自排除（B32-X2/B39-F12）：本应用自身的 BDLocation 回调保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 val config =
                     readConfig() ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 if (!config.optBoolean(
@@ -294,7 +375,7 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                 val (defaultSys, isMercator) = resolveBaiduCoordSystem(coorType)
                 val motion = getCurrentSpoofedMotion(defaultSys) ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
                 val (injLat, injLng) = if (isMercator) bd09llToBd09mc(motion.lat, motion.lng) else motion.lat to motion.lng
-                val injCoorType = if (isMercator) "bd09mc" else "bd09ll"
+                val injCoorType = baiduCoorTypeLabel(defaultSys, isMercator)
                 XposedBridge.logOpenCellIdEvery(
                     "baidu_onReceiveLocation",
                     "onReceiveLocation coorType=$coorType isMercator=$isMercator inject=($injLat,$injLng,$injCoorType)"
@@ -341,6 +422,18 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                 locationClientClass,
                 "registerLocationListener"
             ) { chain, method ->
+                // B41-F2：注册监听时回读 client 已配置的 coorType（getLocOption().getCoorType()），
+                // 补 setCoorType hook 可能错过的更早期配置；client 从未配置时不覆盖缓存
+                try {
+                    val client = chain.thisObject
+                    if (client != null) {
+                        val opt = try { XposedHelpers.callMethod(client, "getLocOption") } catch (_: Throwable) { null }
+                        val ct = if (opt != null) try {
+                            XposedHelpers.callMethod(opt, "getCoorType") as? String
+                        } catch (_: Throwable) { null } else null
+                        if (!ct.isNullOrBlank()) capturedBaiduCoorType = ct
+                    }
+                } catch (_: Throwable) {}
                 val listener = chain.args[0]
                 if (listener != null) {
                     try {
@@ -348,6 +441,8 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                         if (hookedCallbackClasses.putIfAbsent(listenerClazz, true) == null) {
                             try {
                                 XposedHelpers.hookAllMethods(listenerClazz, "onReceiveLocation") { innerChain, innerMethod ->
+                                    // 自排除（B32-X2/B39-F12）：本应用自身的 BDLocation 回调保持真实值
+                                    if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                                     val config = readConfig() ?: return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                                     if (!config.optBoolean("active", false) || innerChain.args.isEmpty()) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                                     val bdLoc = innerChain.args[0] ?: return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
@@ -355,7 +450,7 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                                     val (defaultSys, isMercator) = resolveBaiduCoordSystem(coorType)
                                     val motion = getCurrentSpoofedMotion(defaultSys) ?: return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                                     val (injLat, injLng) = if (isMercator) bd09llToBd09mc(motion.lat, motion.lng) else motion.lat to motion.lng
-                                    val injCoorType = if (isMercator) "bd09mc" else "bd09ll"
+                                    val injCoorType = baiduCoorTypeLabel(defaultSys, isMercator)
                                     XposedBridge.logOpenCellIdEvery(
                                         "baidu_registerListener_onReceiveLocation",
                                         "registerLocationListener onReceiveLocation coorType=$coorType isMercator=$isMercator inject=($injLat,$injLng,$injCoorType)"
@@ -404,11 +499,37 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                 }
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
+            // B41-F2：捕获目标 App 为定位 SDK 配置的 coorType。bd09mc 的 App（自绘地图、像素定位）
+            // 与 bd09ll 的 App 量纲不同，主动推送分支（LocationHooker）据此决定注入 BD-09LL 角度
+            // 还是 BD-09MC 米制坐标，不再硬编码 bd09ll
+            try {
+                val optionClass = XposedHelpers.findClassIfExists(
+                    "com.baidu.location.LocationClientOption", classLoader
+                )
+                if (optionClass != null) {
+                    XposedHelpers.hookAllMethods(optionClass, "setCoorType") { chain, method ->
+                        val ct = chain.args.getOrNull(0) as? String
+                        if (!ct.isNullOrBlank()) capturedBaiduCoorType = ct
+                        return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                    }
+                }
+            } catch (_: Throwable) {}
+            // setCoorType 也可能直接在 LocationClient 上调用（部分 SDK 版本暴露该便捷方法）；
+            // 方法不存在时 hookAllMethods 记 0 条、安全 no-op
+            try {
+                XposedHelpers.hookAllMethods(locationClientClass, "setCoorType") { chain, method ->
+                    val ct = chain.args.getOrNull(0) as? String
+                    if (!ct.isNullOrBlank()) capturedBaiduCoorType = ct
+                    return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+                }
+            } catch (_: Throwable) {}
             XposedHelpers.hookAllMethods(
                 locationClientClass,
                 "getLastKnownLocation"
             ) { chain, method ->
                 val result = chain.proceed(chain.args.toTypedArray())
+                // 自排除（B37-F4）：本应用自身的 BDLocation 保持真实值
+                if (currentPackageName.substringBefore(":") == APP_PACKAGE_NAME) return@hookAllMethods result
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
                     // result 非空时是已存在的真实对象，先读它原本的 coorType 而不是无脑假设 bd09ll
@@ -419,7 +540,7 @@ internal fun LocationHooker.hookBaiduSDK(classLoader: ClassLoader) {
                     val motion = getCurrentSpoofedMotion(defaultSys)
                     if (motion != null) {
                         val (injLat, injLng) = if (isMercator) bd09llToBd09mc(motion.lat, motion.lng) else motion.lat to motion.lng
-                        val injCoorType = if (isMercator) "bd09mc" else "bd09ll"
+                        val injCoorType = baiduCoorTypeLabel(defaultSys, isMercator)
                         val bdLoc = result ?: try {
                             val bdLocClass = XposedHelpers.findClass("com.baidu.location.BDLocation", classLoader)
                             bdLocClass.getConstructor().newInstance()

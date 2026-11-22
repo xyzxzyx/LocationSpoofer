@@ -205,7 +205,12 @@ internal fun LocationHooker.hookGnssStatus(classLoader: ClassLoader) {
                     val statusObj = result ?: chain.args.firstOrNull()
                     if (statusObj != null) {
                         try {
-                            val satellites = GnssFastMockEngine.getOrCreateSpoofedGpsSatellites(classLoader, count)
+                            // enable_jitter 与 GnssStatus 通道同口径（B38-F2）
+                            val satellites = GnssFastMockEngine.getOrCreateSpoofedGpsSatellites(
+                                classLoader,
+                                count,
+                                config.optBoolean("enable_jitter", true)
+                            )
                             XposedHelpers.setObjectField(statusObj, "mSatellites", satellites)
                         } catch (_: Throwable) {}
                     }
@@ -225,7 +230,9 @@ internal fun LocationHooker.hookGnssStatus(classLoader: ClassLoader) {
                 val config = readConfig()
                 if (config != null && config.optBoolean("active", false)) {
                     val count = config.optInt("satellite_count", 20)
-                    return@hookMethod GnssFastMockEngine.getOrCreateSpoofedGpsSatellites(classLoader, count)
+                    // enable_jitter 与 GnssStatus 通道同口径（B38-F2）
+                    val enableJitter = config.optBoolean("enable_jitter", true)
+                    return@hookMethod GnssFastMockEngine.getOrCreateSpoofedGpsSatellites(classLoader, count, enableJitter)
                 }
                 return@hookMethod chain.proceed(chain.args.toTypedArray())
             }
@@ -244,6 +251,8 @@ internal fun LocationHooker.hookGnssStatus(classLoader: ClassLoader) {
 internal fun LocationHooker.createSpoofedGpsSatellites(classLoader: ClassLoader): Iterable<Any> {
     val config = readConfig()
     val count = config?.optInt("satellite_count", 20) ?: 20
-    return GnssFastMockEngine.getOrCreateSpoofedGpsSatellites(classLoader, count)
+    // enable_jitter 与 GnssStatus 通道同口径（B38-F2）
+    val enableJitter = config?.optBoolean("enable_jitter", true) ?: true
+    return GnssFastMockEngine.getOrCreateSpoofedGpsSatellites(classLoader, count, enableJitter)
 }
 

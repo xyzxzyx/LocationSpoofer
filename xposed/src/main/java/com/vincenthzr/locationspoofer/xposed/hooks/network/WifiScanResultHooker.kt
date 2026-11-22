@@ -96,29 +96,11 @@ internal fun LocationHooker.hookWifiScanResults(classLoader: ClassLoader) {
                             fakeScanResult, "capabilities",
                             wifi.optString("capabilities", realCapabilities.random())
                         )
-                        // 适配 ColorOS / OxygenOS / HyperOS: 必须初始化 informationElements 和 radioChainInfos，否则 ColorOS OplusWifiScanStatistics 会报 NPE 导致 system_server 崩溃重启进入安全模式
-                        try {
-                            val ieClass = XposedHelpers.findClassIfExists(
-                                "android.net.wifi.ScanResult\$InformationElement",
-                                classLoader
-                            )
-                            if (ieClass != null) {
-                                val emptyIeArray = ReflectArray.newInstance(ieClass, 0)
-                                XposedHelpers.setObjectField(fakeScanResult, "informationElements", emptyIeArray)
-                            }
-                        } catch (e: Throwable) {
-                        }
-                        try {
-                            val rciClass = XposedHelpers.findClassIfExists(
-                                "android.net.wifi.ScanResult\$RadioChainInfo",
-                                classLoader
-                            )
-                            if (rciClass != null) {
-                                val emptyRciArray = ReflectArray.newInstance(rciClass, 0)
-                                XposedHelpers.setObjectField(fakeScanResult, "radioChainInfos", emptyRciArray)
-                            }
-                        } catch (e: Throwable) {
-                        }
+                        // wifiSsid + IE/RCI 兼容字段统一走 initScanResultCompatFields
+                        //（B41-F3/B43-X1 四条伪造路径同口径）：ColorOS / OxygenOS / HyperOS
+                        // 统计组件读 null 数组抛 NPE 可致 system_server 崩溃进安全模式，
+                        // wifiSsid 供 API 29+ SDK getWifiSsid() 读 bytes；写入失败静默降级
+                        initScanResultCompatFields(fakeScanResult, finalSsid, classLoader)
                         try {
                             val offsetNanos = (rng.nextInt(200_000) * 1000L)
                             XposedHelpers.setLongField(
@@ -148,16 +130,20 @@ internal fun LocationHooker.hookWifiScanResults(classLoader: ClassLoader) {
                     }
 
                     if (fakeList.isEmpty()) {
+                        // 无 wifi_json 兜底热点：进程级共享 rng + 按坐标派生随机盐（B43-F1），
+                        // BSSID 首字节强制本地管理位 (b0 and 0xFE) or 0x02——随机全局组播/OUI
+                        // 形态本身就是可检测特征
                         val lat = config.optDouble("lat", 0.0)
                         val lng = config.optDouble("lng", 0.0)
-                        val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong())
+                        val seed = ((lat * 100000).toLong() xor (lng * 100000).toLong()) xor rng.nextLong()
                         val random = java.util.Random(seed)
                         for (i in 0 until 5) {
                             val fakeWifi = org.json.JSONObject()
                             fakeWifi.put("ssid", "WIFI_${random.nextInt(9000) + 1000}")
+                            val b0 = (random.nextInt(256) and 0xFE) or 0x02
                             val bssid = String.format(
                                 "%02x:%02x:%02x:%02x:%02x:%02x",
-                                random.nextInt(256), random.nextInt(256), random.nextInt(256),
+                                b0, random.nextInt(256), random.nextInt(256),
                                 random.nextInt(256), random.nextInt(256), random.nextInt(256)
                             )
                             fakeWifi.put("bssid", bssid)
@@ -167,8 +153,17 @@ internal fun LocationHooker.hookWifiScanResults(classLoader: ClassLoader) {
                             addFakeScanResult(fakeWifi)
                         }
                     }
-                } catch (e: Throwable) { /* 忽略 */
+                } catch (e: Throwable) {
+                    // 构造失败必须留痕（B43-F2）：静默吞掉会让 fakeList 为空走兜底路径，
+                    // 排查时无任何线索
+                    XposedBridge.log("[LocationSpoofer] getScanResults mock 构造失败: $e")
                 }
+            }
+            // mock 构造失败或 fakeList 仍为空：回退 chain.proceed 透传真实结果并记日志（B43-F2/B43-F3），
+            // 不再静默返回空/残缺列表清零目标 App 的 Wi-Fi 环境
+            if (fakeList.isEmpty()) {
+                XposedBridge.log("[LocationSpoofer] getScanResults mock produced no results; passing through real scan")
+                return@hookMethod chain.proceed(chain.args.toTypedArray())
             }
             return@hookMethod fakeList
         }

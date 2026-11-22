@@ -131,6 +131,10 @@ internal fun LocationHooker.hookCellEnvironment(
             }
 
             "getNeighboringCellInfo" -> {
+                // mock_cell=false 时透传真实邻区（B42-X2），其余保持伪空列表
+                if (!config.optBoolean("mock_cell", true)) {
+                    return chain.proceed(chain.args.toTypedArray())
+                }
                 XposedBridge.logOpenCellId("getNeighboringCellInfo returning empty list")
                 return java.util.ArrayList<Any>()
             }
@@ -193,43 +197,38 @@ internal fun LocationHooker.hookCellEnvironment(
             "$methodName called mockCell=$mockCell cellJsonCount=${cellArray?.length() ?: 0}"
         )
         when (methodName) {
+            // mock_cell=false 时 getNetworkOperator/Name/getNetworkType/getNeighboringCellInfo 全部透传（B42-X2）：
+            // 返回 ""/0/空列表同样是"没有运营商"的可检测异常
             "getNetworkOperator" -> {
                 if (cellArray != null && cellArray.length() > 0) {
-                    val cell = cellArray.getJSONObject(0)
-                    val mcc = positiveJsonInt(cell, "mcc", default = 460)
-                    val mnc = positiveJsonInt(cell, "mnc", "net", default = 0)
-                    val operator = String.format(java.util.Locale.US, "%d%02d", mcc, mnc)
+                    // F5 同源化：operator 数值串统一由 operatorNumericFor 构造，与
+                    // getNetworkOperatorName / buildFakeServiceState 共用同一来源
+                    val operator = operatorNumericFor(cellArray.getJSONObject(0))
                     XposedBridge.logOpenCellIdEvery(
                         "getNetworkOperator:return:$operator",
                         "getNetworkOperator returning $operator"
                     )
                     return operator
-                } else if (!mockCell) {
-                    return ""
+                } else {
+                    return chain.proceed(chain.args.toTypedArray())
                 }
             }
 
             "getNetworkOperatorName" -> {
                 if (cellArray != null && cellArray.length() > 0) {
-                    val mnc = positiveJsonInt(
-                        cellArray.getJSONObject(0),
-                        "mnc",
-                        "net",
-                        default = 0
-                    )
-                    val result = when (mnc) {
-                        0, 2, 7 -> "中国移动"
-                        1, 6, 9 -> "中国联通"
-                        3, 5, 11 -> "中国电信"
-                        else -> "中国移动"
-                    }
+                    // F5 同源化：与 getNetworkOperator 用同一 operator 数值串，名称按末两位经
+                    // operatorNameFor（与 CellStateAndSignalBuilder 的 ServiceState 映射一致）。
+                    // 删除原先按 mnc 整数独立映射的 when(mnc)——mnc≥100 时两套映射会给出
+                    // 矛盾的运营商名（如 mnc=101：'460101'→"01"→联通 vs else→移动）。
+                    val operator = operatorNumericFor(cellArray.getJSONObject(0))
+                    val result = operatorNameFor(operator)
                     XposedBridge.logOpenCellIdEvery(
                         "getNetworkOperatorName:return:${result}",
                         "getNetworkOperatorName returning ${result}"
                     )
                     return result
-                } else if (!mockCell) {
-                    return ""
+                } else {
+                    return chain.proceed(chain.args.toTypedArray())
                 }
             }
 
@@ -239,8 +238,19 @@ internal fun LocationHooker.hookCellEnvironment(
             "getSimOperatorName" -> { /* 保留真实值 */
             }
 
-            "getNetworkType" -> return if (mockCell) 13 else 0
-            "getDataNetworkType" -> return if (mockCell) 13 else 0
+            // getNetworkType/getDataNetworkType 从 cell_json 的 type 推导（B42-F3）：
+            // NR→NETWORK_TYPE_NR(20)、GSM→GSM(16)、WCDMA→TD_SCDMA/UMTS(3)、LTE→LTE(13)，不再常量 13
+            "getNetworkType", "getDataNetworkType" -> {
+                if (!mockCell) return chain.proceed(chain.args.toTypedArray())
+                val firstType = cellArray?.optJSONObject(0)?.optString("type", "LTE")?.uppercase(java.util.Locale.US)
+                val networkType = when (firstType) {
+                    "NR" -> 20
+                    "GSM" -> 16
+                    "WCDMA", "UMTS" -> 3
+                    else -> 13
+                }
+                return networkType
+            }
             "getPhoneType" -> return 1      // GSM 电话类型
             "getServiceState", "getServiceStateForSlot" -> {
                 if (mockCell) buildFakeServiceState(classLoader, cellArray)?.let {
@@ -284,8 +294,139 @@ internal fun LocationHooker.hookCellEnvironment(
 
     // 3. PhoneStateListener 回调拦截
     // 防止应用通过 TelephonyManager.listen() 的 LISTEN_CELL_INFO 回调
-    // 绕过 getAllCellInfo() 的 Hook 获取真实基站数据
+    // 绕过 getAllCellInfo() 的 Hook 获取真实基站数据。
+    // F4 方案二（与 registerTelephonyCallback 的持续改写模式对齐）：不再在注册瞬间手动
+    // 派发一次性伪快照，而是对 listener 实例的类安装持久 hookAllMethods 改写——
+    // onCellInfoChanged/onCellLocationChanged/onServiceStateChanged/onSignalStrengthsChanged
+    // 按注册事件掩码选择性安装。系统在 listen 注册时会对带掩码的 listener 立即 notifyNow
+    // 补发当前缓存值，经改写钩子转为伪数据；后续系统推送的真实事件流同样在派发路径上
+    // 持续被替换，App 全程只看到伪基站环境。
     try {
+        // 声明类 → 已安装改写钩子的回调方法名集合：同一回调方法只会被安装一次——
+        // 不同 listener 子类可能沿父类解析到同一个声明处（如都落在 PhoneStateListener
+        // 基类的空实现上），按声明类去重避免同一方法被叠加多层钩子；同一 listener 类
+        // 多次注册（不同事件掩码）时新掩码涉及的方法仍会补装。热重载后模块实例重建，
+        // 本集合随旧实例失效，新实例会对新回调类重新安装（旧 handle 由框架随旧模块卸载）。
+        val listenHookedMethods = java.util.WeakHashMap<Class<*>, MutableSet<String>>()
+
+        // 伪 CellLocation 构造：与 handleCellMethod 的 getCellLocation 分支同源——
+        // cell_json 首小区的 lac/cid，缺失时按坐标派生 fallback
+        fun buildFakeCellLocation(
+            freshConfig: org.json.JSONObject,
+            lat: Double,
+            lng: Double
+        ): Any? = try {
+            val gsmCellLocationClass = XposedHelpers.findClass(
+                "android.telephony.gsm.GsmCellLocation", classLoader
+            )
+            val fakeLocation = XposedHelpers.newInstance(gsmCellLocationClass)
+            val cellArray = freshConfig.optJSONArray("cell_json")
+            val lac: Int
+            val cid: Int
+            val cell = cellArray?.optJSONObject(0)
+            if (cell != null) {
+                lac = cellAreaCode(cell, fallbackAreaCode(lat, lng))
+                cid = cellIdentityCode(cell, fallbackCellIdentity(lat, lng))
+            } else {
+                lac = fallbackAreaCode(lat, lng)
+                cid = fallbackCellIdentity(lat, lng)
+            }
+            XposedHelpers.callMethod(fakeLocation, "setLacAndCid", lac, cid)
+            fakeLocation
+        } catch (e: Throwable) {
+            XposedBridge.logOpenCellId("listen buildFakeCellLocation failed: $e")
+            null
+        }
+
+        fun installListenCallbackHooks(
+            listenerClass: Class<*>,
+            needsCellInfo: Boolean,
+            needsCellLocation: Boolean,
+            needsServiceState: Boolean,
+            needsSignalStrength: Boolean
+        ) {
+            val wants = arrayOf(
+                "onCellInfoChanged" to needsCellInfo,
+                "onCellLocationChanged" to needsCellLocation,
+                "onServiceStateChanged" to needsServiceState,
+                "onSignalStrengthsChanged" to needsSignalStrength
+            )
+            for ((methodName, needed) in wants) {
+                if (!needed) continue
+                // 子类未覆写回调方法时沿父类查找最近的非抽象声明（PhoneStateListener 基类的
+                // 空实现兜底）；只挂最近声明处，避免基类钩子与子类钩子在 super 调用链上叠加
+                var declaring: Class<*>? = listenerClass
+                while (declaring != null) {
+                    val found = declaring.declaredMethods.any {
+                        it.name == methodName &&
+                            !java.lang.reflect.Modifier.isAbstract(it.modifiers)
+                    }
+                    if (found) break
+                    declaring = declaring.superclass
+                }
+                val targetClass = declaring ?: continue
+                // 按解析后的声明类去重：两个 listener 子类都未覆写某回调时，它们会解析到
+                // 同一个基类声明处——已装过就不再叠加钩子
+                val installed = listenHookedMethods.getOrPut(targetClass) { mutableSetOf() }
+                if (methodName in installed) continue
+                try {
+                    XposedHelpers.hookAllMethods(targetClass, methodName) { innerChain, _ ->
+                        val freshConfig = readConfig() ?: return@hookAllMethods innerChain.proceed(
+                            innerChain.args.toTypedArray()
+                        )
+                        if (!freshConfig.optBoolean("active", false)) {
+                            return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
+                        }
+                        // mock_cell=false 时透传真实回调值（B42-X2）：与 getAllCellInfo/
+                        // getServiceState/registerTelephonyCallback 的透传语义一致，不注入伪数据。
+                        // 钩子常驻 + freshConfig 门控：用户中途切换 mock_cell 时已注册 listener
+                        // 的事件流即时跟随，无需应用重新 listen
+                        if (!freshConfig.optBoolean("mock_cell", true)) {
+                            return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
+                        }
+                        val lat = freshConfig.optDouble("lat", 0.0)
+                        val lng = freshConfig.optDouble("lng", 0.0)
+                        val newArgs = innerChain.args.toTypedArray().clone()
+                        if (newArgs.isNotEmpty()) {
+                            val fake: Any? = when (methodName) {
+                                "onCellInfoChanged" -> buildFakeCellInfoList(
+                                    classLoader,
+                                    lat,
+                                    lng,
+                                    freshConfig
+                                )
+                                "onCellLocationChanged" -> buildFakeCellLocation(
+                                    freshConfig,
+                                    lat,
+                                    lng
+                                )
+                                "onServiceStateChanged" -> buildFakeServiceState(
+                                    classLoader,
+                                    freshConfig.optJSONArray("cell_json")
+                                )
+                                else -> buildFakeSignalStrength(classLoader, freshConfig)
+                            }
+                            if (fake != null) {
+                                newArgs[0] = fake
+                                XposedBridge.logOpenCellIdEvery(
+                                    "listen:$methodName:injected",
+                                    "listen $methodName injected fake (class=${targetClass.name})"
+                                )
+                            }
+                        }
+                        return@hookAllMethods innerChain.proceed(newArgs)
+                    }
+                    installed.add(methodName)
+                    XposedBridge.logOpenCellId(
+                        "listen installed persistent $methodName hook on ${targetClass.name}"
+                    )
+                } catch (e: Throwable) {
+                    XposedBridge.logOpenCellId(
+                        "listen install $methodName hook on ${targetClass.name} failed: $e"
+                    )
+                }
+            }
+        }
         XposedHelpers.hookMethod(
             "android.telephony.TelephonyManager", classLoader, "listen",
             "android.telephony.PhoneStateListener",
@@ -311,8 +452,6 @@ internal fun LocationHooker.hookCellEnvironment(
             val listener =
                 chain.args[0] ?: return@hookMethod chain.proceed(chain.args.toTypedArray())
             val originalEvents = chain.args[1] as Int
-            val lat = config.optDouble("lat", 0.0)
-            val lng = config.optDouble("lng", 0.0)
             val mockCell = config.optBoolean("mock_cell", true)
             val cellJsonCount = config.optJSONArray("cell_json")?.length() ?: 0
             val needsCellInfo = (originalEvents and 0x400) != 0
@@ -330,115 +469,22 @@ internal fun LocationHooker.hookCellEnvironment(
                     )
                 } mockCell=$mockCell cellJsonCount=$cellJsonCount"
             )
-            val fakeCells by lazy {
-                if (mockCell) {
-                    buildFakeCellInfoList(classLoader, lat, lng, config)
-                } else {
-                    java.util.ArrayList<Any>()
-                }
-            }
-            if ((originalEvents and 0x10) != 0) {
-                try {
-                    if (mockCell) {
-                        val gsmCellLocationClass = XposedHelpers.findClass(
-                            "android.telephony.gsm.GsmCellLocation", classLoader
-                        )
-                        val fakeLocation =
-                            XposedHelpers.newInstance(gsmCellLocationClass)
-                        val cellArray = config.optJSONArray("cell_json")
-                        val lac: Int
-                        val cid: Int
-                        if (cellArray != null && cellArray.length() > 0) {
-                            val cell = cellArray.getJSONObject(0)
-                            lac = cellAreaCode(cell, fallbackAreaCode(lat, lng))
-                            cid = cellIdentityCode(cell, fallbackCellIdentity(lat, lng))
-                        } else {
-                            lac = fallbackAreaCode(lat, lng)
-                            cid = fallbackCellIdentity(lat, lng)
-                        }
-                        XposedHelpers.callMethod(
-                            fakeLocation,
-                            "setLacAndCid",
-                            lac,
-                            cid
-                        )
-                        XposedHelpers.callMethod(
-                            listener,
-                            "onCellLocationChanged",
-                            fakeLocation
-                        )
-                        XposedBridge.logOpenCellIdEvery(
-                            "listen:onCellLocationChanged:$lac:$cid",
-                            "listen dispatched onCellLocationChanged lac=$lac cid=$cid"
-                        )
-                    }
-                } catch (e: Throwable) {
-                    XposedBridge.logOpenCellId("listen onCellLocationChanged failed: $e")
-                }
-            }
-            if ((originalEvents and 0x400) != 0) {
-                try {
-                    XposedHelpers.callMethod(listener, "onCellInfoChanged", fakeCells)
-                    XposedBridge.logOpenCellIdEvery(
-                        "listen:onCellInfoChanged:${fakeCells.size}",
-                        "listen dispatched onCellInfoChanged fakeCells=${fakeCells.size}"
-                    )
-                } catch (e: Throwable) {
-                    XposedBridge.logOpenCellId("listen onCellInfoChanged failed: $e")
-                }
-            }
-            if ((originalEvents and 0x1) != 0) {
-                try {
-                    buildFakeServiceState(classLoader, config.optJSONArray("cell_json"))
-                        ?.let {
-                            XposedHelpers.callMethod(
-                                listener,
-                                "onServiceStateChanged",
-                                it
-                            )
-                        }
-                    XposedBridge.logOpenCellIdEvery(
-                        "listen:onServiceStateChanged",
-                        "listen dispatched onServiceStateChanged"
-                    )
-                } catch (e: Throwable) {
-                    XposedBridge.logOpenCellId("listen onServiceStateChanged failed: $e")
-                }
-            }
-            if ((originalEvents and 0x100) != 0) {
-                try {
-                    buildFakeSignalStrength(classLoader, config)
-                        ?.let {
-                            XposedHelpers.callMethod(
-                                listener,
-                                "onSignalStrengthsChanged",
-                                it
-                            )
-                        }
-                    XposedBridge.logOpenCellIdEvery(
-                        "listen:onSignalStrengthsChanged",
-                        "listen dispatched onSignalStrengthsChanged"
-                    )
-                } catch (e: Throwable) {
-                    XposedBridge.logOpenCellId("listen onSignalStrengthsChanged failed: $e")
-                }
-            }
-            var events = originalEvents
-            // 移除会泄漏真实蜂窝环境的标志位
-            // 这样系统就不会将真实的基站变更回调给应用
-            events = events and 0x1.inv()    // 监听服务状态
-            events = events and 0x10.inv()   // 监听基站位置
-            events = events and 0x100.inv()  // 监听信号强度
-            events = events and 0x400.inv()  // 监听基站信息
-            val newArgs = chain.args.toTypedArray().clone()
-            if (newArgs.size > 1) {
-                newArgs[1] = events
-            }
-            XposedBridge.logOpenCellIdEvery(
-                "listen:sanitized:$originalEvents:$events",
-                "TelephonyManager.listen sanitized events=0x${events.toString(16)}"
+            // F4 方案二：删除注册瞬间的一次性伪造派发（onCellLocationChanged/onCellInfoChanged/
+            // onServiceStateChanged/onSignalStrengthsChanged）。系统在 listen 注册时对带掩码的
+            // listener 立即 notifyNow 补发当前缓存值，经上面安装的持久改写钩子转为伪数据；
+            // 手动派发会与 notifyNow 补发叠加成注册瞬间的双份初始回调（F2 残留），故不再保留。
+            installListenCallbackHooks(
+                listener.javaClass,
+                needsCellInfo,
+                needsCellLocation,
+                needsServiceState,
+                needsSignalStrength
             )
-            return@hookMethod chain.proceed(newArgs)
+            // 事件掩码不再剥离（B42-F4）：与 registerTelephonyCallback 的持续改写模式对齐。
+            // 剥离掩码会让系统端不再推送真实事件，但剥离后没有改写路径——应用注册的
+            // LISTEN_CELL_INFO 等掩码被清后，后续基站变化一个都收不到，反而暴露异常。
+            // 保留原始掩码让系统持续派发，派发路径上由上面的持久改写钩子替换成伪数据。
+            return@hookMethod chain.proceed(chain.args.toTypedArray())
         }
         XposedBridge.logOpenCellId("Installed TelephonyManager.listen hook")
     } catch (e: Throwable) {
@@ -469,23 +515,26 @@ internal fun LocationHooker.hookCellEnvironment(
                 return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             }
 
-            val executor =
-                chain.args[0] as? java.util.concurrent.Executor ?: return@hookAllMethods null
-            val callback = chain.args[1] ?: return@hookAllMethods null
+            // 按参数类型定位 executor/callback（filterIsInstance），GMS≥21 的三参重载不再返回 null 吞掉（B42-F1）
+            val executor = chain.args.filterIsInstance<java.util.concurrent.Executor>().firstOrNull()
+                ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            val callback = chain.args.firstOrNull { arg ->
+                arg != null && LocationHooker.hasTypeByName(arg.javaClass, "android.telephony.CellInfoCallback")
+            } ?: return@hookAllMethods chain.proceed(chain.args.toTypedArray())
             XposedBridge.logOpenCellIdEvery(
                 "requestCellInfoUpdate:called:${callback.javaClass.name}",
                 "requestCellInfoUpdate called callback=${callback.javaClass.name} args=${chain.args.size}"
             )
 
             val mockCell = config.optBoolean("mock_cell", true)
+            if (!mockCell) {
+                // mock_cell=false 直接透传系统真实列表：与 :123-125 声明语义一致（B42-X1）
+                return@hookAllMethods chain.proceed(chain.args.toTypedArray())
+            }
             val lat = config.optDouble("lat", 0.0)
             val lng = config.optDouble("lng", 0.0)
 
-            val fakeCells = if (mockCell) {
-                buildFakeCellInfoList(classLoader, lat, lng, config)
-            } else {
-                java.util.ArrayList<Any>()
-            }
+            val fakeCells = buildFakeCellInfoList(classLoader, lat, lng, config)
 
             // 异步回调
             executor.execute {
@@ -573,6 +622,13 @@ internal fun LocationHooker.hookCellEnvironment(
                             false
                         )
                     ) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
+                    // mock_cell=false 时透传真实基站列表（B42-X2）：与 getAllCellInfo/listen 的
+                    // 透传语义一致，不再无条件替换成伪基站
+                    if (!freshConfig.optBoolean(
+                            "mock_cell",
+                            true
+                        )
+                    ) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                     val lat = freshConfig.optDouble("lat", 0.0)
                     val lng = freshConfig.optDouble("lng", 0.0)
                     val fakeCells = buildFakeCellInfoList(
@@ -613,6 +669,12 @@ internal fun LocationHooker.hookCellEnvironment(
                             false
                         )
                     ) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
+                    // mock_cell=false 时透传真实 ServiceState（B42-X2）：不注入伪数据
+                    if (!freshConfig.optBoolean(
+                            "mock_cell",
+                            true
+                        )
+                    ) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                     val fakeState = buildFakeServiceState(
                         classLoader,
                         freshConfig.optJSONArray("cell_json")
@@ -647,6 +709,12 @@ internal fun LocationHooker.hookCellEnvironment(
                     if (!freshConfig.optBoolean(
                             "active",
                             false
+                        )
+                    ) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
+                    // mock_cell=false 时透传真实信号强度（B42-X2）：不注入伪数据
+                    if (!freshConfig.optBoolean(
+                            "mock_cell",
+                            true
                         )
                     ) return@hookAllMethods innerChain.proceed(innerChain.args.toTypedArray())
                     val fakeSignal = buildFakeSignalStrength(classLoader, freshConfig)
