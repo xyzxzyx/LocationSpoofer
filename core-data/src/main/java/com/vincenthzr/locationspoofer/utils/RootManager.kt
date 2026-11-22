@@ -19,6 +19,10 @@ class RootManager {
          * 不合法的包名返回 null，调用方跳过。
          */
         fun safePackage(pkg: String): String? = pkg.takeIf { SAFE_PACKAGE.matches(it) }
+
+        /** runCommand 的合成退出码：su 挂死超时 / 进程无法启动或执行异常（非 shell 命令自身退出码） */
+        private const val EXECUTION_TIMEOUT = -101
+        private const val EXECUTION_FAILED = -102
     }
 
     suspend fun checkRootAccess(): Boolean =
@@ -34,15 +38,16 @@ class RootManager {
                 android.util.Log.w(TAG, "Refusing root command for invalid package name")
                 return@withContext false
             }
-            val cmds = """
-                dumpsys deviceidle whitelist +$pkg 2>/dev/null || true
-                cmd appops set $pkg RUN_IN_BACKGROUND allow 2>/dev/null || true
-                cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
-                cmd appops set $pkg WAKE_LOCK allow 2>/dev/null || true
-                cmd appops set $pkg AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null || true
-                am set-standby-bucket $pkg active 2>/dev/null || true
-            """.trimIndent()
-            executeCommand(cmds) != "ERROR"
+            runExemptionCommands(
+                listOf(
+                    "dumpsys deviceidle whitelist +$pkg",
+                    "cmd appops set $pkg RUN_IN_BACKGROUND allow",
+                    "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow",
+                    "cmd appops set $pkg WAKE_LOCK allow",
+                    "cmd appops set $pkg AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore",
+                    "am set-standby-bucket $pkg active"
+                )
+            )
         }
 
     /**
@@ -61,16 +66,17 @@ class RootManager {
                 }
             }
             if (safe.isEmpty()) return@withContext true
-            val cmds = safe.joinToString("\n") { pkg ->
-                """
-                    dumpsys deviceidle whitelist +$pkg 2>/dev/null || true
-                    cmd appops set $pkg RUN_IN_BACKGROUND allow 2>/dev/null || true
-                    cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
-                    cmd appops set $pkg WAKE_LOCK allow 2>/dev/null || true
-                    am set-standby-bucket $pkg active 2>/dev/null || true
-                """.trimIndent()
-            }
-            executeCommand(cmds) != "ERROR"
+            runExemptionCommands(
+                safe.flatMap { pkg ->
+                    listOf(
+                        "dumpsys deviceidle whitelist +$pkg",
+                        "cmd appops set $pkg RUN_IN_BACKGROUND allow",
+                        "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow",
+                        "cmd appops set $pkg WAKE_LOCK allow",
+                        "am set-standby-bucket $pkg active"
+                    )
+                }
+            )
         }
 
     /** Read-only diagnostics: no SELinux patches, probe files, or root scripts are needed. */
@@ -129,9 +135,68 @@ class RootManager {
         result != "ERROR"
     }
 
-    fun executeCommand(command: String): String = runCommand(command, null)
+    /**
+     * 文本协议（保持既有调用方兼容）：成功 → 命令原始输出（无输出时为空串，不再返回
+     * "SUCCESS"，空输出与哨兵不混用语义，HookStatusRepository 等 JSON 解析方拿到空串时
+     * parse 稳定返回 null）；失败（非零退出/超时/su 不可用）→ 哨兵 "ERROR"。
+     * `!= "ERROR"` 的布尔调用方语义与旧版完全一致；结构化退出码见 runCommand。
+     */
+    fun executeCommand(command: String): String {
+        val (exitCode, output) = runCommand(command, null)
+        return if (exitCode == 0) output else "ERROR"
+    }
 
-    private fun runCommand(command: String, input: String?): String {
+    /**
+     * 豁免批量命令逐条独立执行：每条命令独立捕获退出码与输出并记日志，任何一条失败都
+     * 可见（返回 false）。不再把多条命令拼成一个脚本靠尾部 `|| true` 把整体退出码恒置 0——
+     * 那会让 executeCommand(cmds) != "ERROR" 在 root 可用时恒为 true，真实豁免命令失败被吞。
+     * 普通命令失败不中断（旧脚本无 set -e，后续命令照常执行，保持覆盖语义）；但命令超时
+     * 说明 su 传输本身挂死，后续命令只会同样各耗满 15s，立即止损返回 false。
+     */
+    private fun runExemptionCommands(commands: List<String>): Boolean {
+        var allOk = true
+        for ((index, cmd) in commands.withIndex()) {
+            val (exitCode, output) = runCommand(cmd, null)
+            when {
+                exitCode == EXECUTION_TIMEOUT -> {
+                    android.util.Log.e(
+                        TAG,
+                        "Exemption command timed out, aborting remaining ${commands.size - index - 1}: $cmd"
+                    )
+                    return false
+                }
+                exitCode == 0 -> Unit
+                else -> {
+                    allOk = false
+                    android.util.Log.e(
+                        TAG,
+                        "Exemption command failed (exit=$exitCode): $cmd${if (output.isEmpty()) "" else " | ${output.take(500)}"}"
+                    )
+                }
+            }
+        }
+        return allOk
+    }
+
+    /**
+     * 等待 su 子进程完成的硬上限：su 挂死（root 授权弹窗无人应答/su 损坏）时
+     * Process.waitFor() 不可中断，调用方外层的 withTimeout/withContext 打不断
+     * （协程停在阻塞调用上，取消无法投递），必须由这里限时收敛，否则状态页
+     * hookLoading 等一次性刷新守卫会被永久卡死。取约 15 秒：覆盖 BootCompletedReceiver
+     * 8 秒 / goAsync 广播约 10 秒窗口——接收器路径由各自的外层超时先行放弃并 finish()
+     * （尽力收敛，在途 su 最多拖到 15s），这里同时给 OEM su 冷启动/授权应答留余量，
+     * 不误杀尚在进行的合法命令。超时统一 destroyForcibly，调用方按失败处理，
+     * 不再无限等待把调用协程挂死。
+     */
+    private val COMMAND_TIMEOUT_SECONDS = 15L
+
+    /**
+     * runCommand 返回 (exitCode, output)：exitCode==0 且无输出时 output 为空串（不构造
+     * "SUCCESS" 文本，避免空输出与哨兵语义混用）；非零 exitCode 原样上抛给结构化调用方
+     * （runExemptionCommands 按退出码判定成败并记日志），文本调用方经 executeCommand
+     * 归一为 "ERROR" 哨兵。
+     */
+    private fun runCommand(command: String, input: String?): Pair<Int, String> {
         return try {
             val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
             // Drain output while feeding stdin, so neither pipe can fill and deadlock.
@@ -143,19 +208,26 @@ class RootManager {
                 process.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
                     if (input != null) writer.write(input)
                 }
-                val exitCode = process.waitFor()
-                reader.join()
-                if (exitCode == 0) output.ifEmpty { "SUCCESS" }
-                else {
-                    android.util.Log.e(TAG, "Root command failed ($exitCode): ${output.take(2000)}")
-                    "ERROR"
+                val finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    // 超时：强杀子进程并让 reader 尽快退出（exitCode=EXECUTION_TIMEOUT，调用方按失败处理）
+                    android.util.Log.e(TAG, "Root command timed out after ${COMMAND_TIMEOUT_SECONDS}s: $command")
+                    process.destroyForcibly()
+                    reader.join(2_000L)
+                    return Pair(EXECUTION_TIMEOUT, "")
                 }
+                reader.join(5_000L)
+                val exitCode = process.exitValue()
+                if (exitCode != 0) {
+                    android.util.Log.e(TAG, "Root command failed ($exitCode): ${output.take(2000)}")
+                }
+                Pair(exitCode, output)
             } finally {
                 process.destroy()
             }
         } catch (e: Exception) {
             android.util.Log.e(TAG, "Root command failed", e)
-            "ERROR"
+            Pair(EXECUTION_FAILED, "")
         }
     }
 }

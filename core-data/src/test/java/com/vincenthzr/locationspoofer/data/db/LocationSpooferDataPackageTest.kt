@@ -1,7 +1,6 @@
 package com.vincenthzr.locationspoofer.data.db
 
 import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -13,23 +12,12 @@ import org.junit.Test
  * 这里锁住两件最容易悄悄出问题、又最难靠手测发现的事：
  * 1. 没勾选 API 密钥时，导出的 JSON 里绝不能出现密钥内容（分享场景下这是隐私事故）。
  * 2. 旧的 version 2 文件（没有 settings/apiKeys 字段）必须还能被解析。
+ *
+ * exportJson / importJson 直接引用 Entities.kt 中的共享常量——生产侧
+ * MainViewModelDataIO 用的是同一配置，测试随生产序列化配置的任何改动即时重新验证，
+ * 不再是各自维护、仅靠注释声称一致的手工副本。
  */
 class LocationSpooferDataPackageTest {
-
-    // 与 MainViewModel.exportEnvironmentData 中使用的配置保持一致
-    private val exportJson = Json {
-        prettyPrint = true
-        encodeDefaults = true
-        ignoreUnknownKeys = true
-    }
-
-    // 与 MainViewModel.parseImportPackageInternal 中使用的配置保持一致
-    private val importJson = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        coerceInputValues = true
-        encodeDefaults = true
-    }
 
     @Test
     fun `未勾选密钥时导出的 JSON 不包含任何密钥内容`() {

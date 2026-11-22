@@ -31,14 +31,36 @@ import org.json.JSONObject
 class MockLocationPusher(private val context: Context) {
 
     private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-    private val jitter = LocationJitter()
+    // 按配置的会话盐缓存实例（B32-F3）：盐由 App 进程会话启动时合成（start_timestamp xor
+    // SecureRandom）随配置 session_salt 下发，同一会话复用同一实例；盐变化（新会话）才重建。
+    // 不能类加载时按配置构造（config 在 push 时才到达）；缺盐时 LocationJitter.sessionSalt
+    // 从 start_timestamp 兜底派生，不退回 0L（盐=0 时 seedFor 退化为旧硬编码种子，等于未修）。
+    @Volatile
+    private var jitter: LocationJitter? = null
+    @Volatile
+    private var jitterSalt = Long.MIN_VALUE
+
+    /** 按配置的会话盐取 jitter 实例：同盐复用，盐变化重建（无锁快路径 + 同步块双检）。
+     *  写序必须是「先 instance 后 key」（volatile 释放链，防快路径读到 key 已换、实例未换的
+     *  中间态误用旧盐实例），与 CoordinateConverter 的 jitterFor 同一套约定。 */
+    private fun jitterFor(config: JSONObject): LocationJitter {
+        val salt = LocationJitter.sessionSalt(config)
+        jitter?.takeIf { jitterSalt == salt }?.let { return it }
+        synchronized(this) {
+            jitter?.takeIf { jitterSalt == salt }?.let { return it }
+            val fresh = LocationJitter(salt)
+            jitter = fresh
+            jitterSalt = salt
+            return fresh
+        }
+    }
     private val providers = buildList {
         add(LocationManager.GPS_PROVIDER)
         add(LocationManager.NETWORK_PROVIDER)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
     }
 
-    /** 登记测试定位源；没被选为"模拟位置信息应用"时抛出 [SecurityException] */
+    /** 登记测试定位源；没被选为"模拟位置信息应用"时抛出 [SecurityException]；重试耗尽仍失败时抛出最后一个异常 */
     fun start() {
         for (provider in providers) addProvider(provider)
     }
@@ -52,6 +74,7 @@ class MockLocationPusher(private val context: Context) {
         val wgs = CoordinateUtils.gcj02ToWgs84(motion.lat, motion.lng)
         // 确定性抖动：偏移只依赖绝对时间，与 Hook 层、其他进程同一时刻完全一致
         val enableJitter = config.optBoolean("enable_jitter", true)
+        val jitter = jitterFor(config)
         val (lat, lng) = if (enableJitter) {
             val (dLat, dLng) = jitter.drift(now / 1000.0)
             wgs.lat + dLat to wgs.lng + dLng
@@ -67,8 +90,10 @@ class MockLocationPusher(private val context: Context) {
                 if (provider == LocationManager.NETWORK_PROVIDER) NETWORK_ACCURACY_M else accuracy)
             try {
                 locationManager.setTestProviderLocation(provider, location)
-            } catch (_: IllegalArgumentException) {
-                // 停止时 LocationRepository 先撤销定位源、再停服务，这一瞬间定位源已不存在，下一轮任务就被取消了
+            } catch (e: IllegalArgumentException) {
+                // 停止时 LocationRepository 先撤销定位源、再停服务，这一瞬间定位源已不存在，下一轮任务就被取消；
+                // 持续失败的源单独记录，不再每秒静默吞掉
+                if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "test provider $provider no longer registered")
             }
         }
     }
@@ -117,7 +142,10 @@ class MockLocationPusher(private val context: Context) {
                 lastError = e
             }
         }
+        // 重试耗尽：把失败上抛给调用方（SpoofingService.startMockPushing 与 SecurityException
+        // 同样走 abortMockMode 收尾并给用户可见提示），不再静默吞掉
         Log.e(TAG, "Could not add test provider $provider", lastError)
+        throw (lastError ?: IllegalStateException("addTestProvider($provider) failed"))
     }
 
     private fun removeProvider(provider: String) {

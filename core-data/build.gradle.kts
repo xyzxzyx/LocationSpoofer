@@ -43,6 +43,9 @@ dependencies {
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
 
+    // B11-F3：环境数据源 Token 加密存储（EncryptedSharedPreferences + Keystore 主密钥）
+    implementation(libs.androidx.security.crypto)
+
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
 }

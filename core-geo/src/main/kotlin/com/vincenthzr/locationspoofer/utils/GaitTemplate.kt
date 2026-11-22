@@ -65,13 +65,29 @@ class GaitTemplate(
         private const val VERSION = "v1"
         private const val RATE_HZ = 50.0
 
+        /** 编码串总长上限：恶意/畸形模板（导入路径可进 prefs）不再把解析期内存拖爆（B31-F1） */
+        const val MAX_ENCODED_LENGTH = 64 * 1024
+        /** cadenceSpm 合理区间：超出视为脏数据拒绝 */
+        private const val MIN_CADENCE_SPM = 20
+        private const val MAX_CADENCE_SPM = 300
+
         fun decode(encoded: String?): GaitTemplate? {
             if (encoded.isNullOrBlank()) return null
+            // 入口限长：64KB 远超正常模板体积（约 1KB），超限直接拒绝
+            if (encoded.length > MAX_ENCODED_LENGTH) return null
             return try {
                 val parts = encoded.split(';')
                 if (parts.size != 6 || parts[0] != VERSION) return null
-                val axes = parts.subList(3, 6).map { p -> p.split(',').map { it.toFloat() }.toFloatArray() }
-                GaitTemplate(axes[0], axes[1], axes[2], parts[1].toInt(), parts[2].toInt())
+                val axes = parts.subList(3, 6).map { p ->
+                    val floats = p.split(',').map { it.toFloat() }.toFloatArray()
+                    // 逐样本 isFinite 校验：NaN/Infinity 混进模板会在回放时污染加速度伪造
+                    if (floats.any { !it.isFinite() }) return null
+                    floats
+                }
+                val cadence = parts[1].toIntOrNull() ?: return null
+                val strides = parts[2].toIntOrNull() ?: return null
+                if (cadence !in MIN_CADENCE_SPM..MAX_CADENCE_SPM || strides < 0) return null
+                GaitTemplate(axes[0], axes[1], axes[2], cadence, strides)
             } catch (_: Exception) {
                 null
             }

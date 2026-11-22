@@ -44,6 +44,13 @@ class SettingsRepository(private val settingsManager: SettingsManager) {
         settingsManager.baiduApiKey = value
     }
 
+    /** 百度个性化样式 ID（B3-F4）：与创建它的账号 ak 绑定，跟随百度 ak 一并导出/导入 */
+    fun getBaiduCustomStyleId(): String = settingsManager.baiduCustomStyleId
+
+    fun setBaiduCustomStyleId(value: String) {
+        settingsManager.baiduCustomStyleId = value
+    }
+
     fun getGoogleApiKey(): String = settingsManager.googleApiKey
 
     fun setGoogleApiKey(value: String) {
@@ -91,6 +98,10 @@ class SettingsRepository(private val settingsManager: SettingsManager) {
     fun setAppCoordinateSystems(map: Map<String, String>) =
         settingsManager.setAppCoordinateSystems(map)
 
+    /** 移除单个包名的坐标系映射，恢复"未配置"（默认 AUTO 行为） */
+    fun removeAppCoordinateSystem(packageName: String) =
+        settingsManager.removeAppCoordinateSystem(packageName)
+
     fun getSystemHookPackages(): Set<String> = settingsManager.getSystemHookPackages()
 
     fun setSystemHookPackages(packages: Set<String>) =
@@ -108,17 +119,19 @@ class SettingsRepository(private val settingsManager: SettingsManager) {
             settingsManager.isSpoofingActive = value
         }
 
-    var lastSpoofedLat: String
-        get() = settingsManager.lastSpoofedLat
-        set(value) {
-            settingsManager.lastSpoofedLat = value
-        }
+    /**
+     * 起点 lat/lng 的一次性成对快照读：经 [SettingsManager.getLastSpoofedPosition]
+     * 先读 lat 后读 lng 各取一次后成对返回，消除调用侧两次独立 getter 之间被并发
+     * 批量写入插入的"A 会话纬度 + B 会话经度"撕裂窗口。
+     * 键恒有值（未写入过/已清空时为 "0" 哨兵，语义由调用方处理）；写路径只有
+     * [setLastSpoofedPosition] 的单 Editor 批量事务，key 级 setter 已删除。
+     */
+    fun getLastSpoofedPosition(): Pair<String, String> = settingsManager.getLastSpoofedPosition()
 
-    var lastSpoofedLng: String
-        get() = settingsManager.lastSpoofedLng
-        set(value) {
-            settingsManager.lastSpoofedLng = value
-        }
+    /** 起点 lat/lng 的原子写入：单 Editor 批量 apply() 一次落盘事务，见 [SettingsManager.setLastSpoofedPosition] */
+    fun setLastSpoofedPosition(lat: Double, lng: Double) {
+        settingsManager.setLastSpoofedPosition(lat, lng)
+    }
 
     var mockWifi: Boolean
         get() = settingsManager.mockWifi

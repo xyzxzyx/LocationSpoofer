@@ -23,21 +23,25 @@ object RouteEngine {
      */
     private const val JOYSTICK_MAX_EXTRAPOLATION_MS = 3000L
 
-    // 配置 JSON 只在文件变化时才重新解析，同一个 JSONArray 实例对应同一条路线，按实例缓存即可
-    @Volatile private var cachedRouteArray: JSONArray? = null
-    @Volatile private var cachedPath: RoutePath? = null
+    /** 路线缓存：不可变 holder 整体替换（B32-F1/B34-X2/B32-F2 缓存原子性）——
+     *  两个独立 @Volatile 字段的写入之间存在窗口，并发读者可能拿到新数组配旧 path */
+    private data class RouteCache(val array: JSONArray, val path: RoutePath)
+
+    @Volatile private var routeCache: RouteCache? = null
 
     private fun routePath(routeArray: JSONArray): RoutePath {
-        val cached = cachedPath
-        if (routeArray === cachedRouteArray && cached != null) return cached
+        val cached = routeCache
+        if (cached != null && routeArray === cached.array) return cached.path
         val points = ArrayList<LatLng>(routeArray.length())
+        val waits = ArrayList<Double>(routeArray.length())
         for (i in 0 until routeArray.length()) {
             val obj = routeArray.optJSONObject(i) ?: continue
             points += LatLng(obj.optDouble("lat", 0.0), obj.optDouble("lng", 0.0))
+            // 红绿灯停留秒数随路线下发（B17-F6）：缺失/非法按 0 处理，与序列化端 wait_sec 对应
+            waits += obj.optDouble("wait_sec", 0.0).takeIf { it.isFinite() } ?: 0.0
         }
-        return RoutePath(points).also {
-            cachedPath = it
-            cachedRouteArray = routeArray
+        return RoutePath(points, waits).also {
+            routeCache = RouteCache(routeArray, it)
         }
     }
 
@@ -51,7 +55,11 @@ object RouteEngine {
         return SpoofedMotion(pos.lat, pos.lng, bearing, speed.toFloat())
     }
 
-    fun calculateCurrentPosition(config: JSONObject, now: Long = System.currentTimeMillis()): SpoofedMotion {
+    /**
+     * [now] 必传（无缺省裸墙钟）：路线模式应传锚定时刻（Hook 端 [SessionStartAnchor] / effectiveSessionNow），
+     * 使速度/方位/步数/海拔等所有通道共用同一时间基，避免各自取墙钟产生相位偏差。
+     */
+    fun calculateCurrentPosition(config: JSONObject, now: Long): SpoofedMotion {
         val base = LatLng(config.optDouble("lat", 0.0), config.optDouble("lng", 0.0))
         val baseBearing = config.optDouble("sim_bearing", 0.0).toFloat()
         val routeArray = config.optJSONArray("route_points")
@@ -75,16 +83,20 @@ object RouteEngine {
         val offset = config.optDouble("route_distance_offset", 0.0).coerceAtLeast(0.0)
         val traveled = offset + realism.distance(speed, elapsedSec)
 
-        val pos = path.positionAt(traveled, config.optBoolean("stop_at_destination", false))
-        val currentSpeed = if (pos.arrived) 0f else realism.speed(speed, elapsedSec).toFloat()
+        // 红绿灯停留语义在 RoutePath 内按 waitSec*speed 折算实现（B17-F6）：
+        // 行进中的瞬时速度与停留判定共用同一路径参数，两端（App/Hook）一致
+        val pos = path.positionAt(traveled, config.optBoolean("stop_at_destination", false), speed)
+        val currentSpeed = if (pos.arrived || pos.waiting) 0f else realism.speed(speed, elapsedSec).toFloat()
         return SpoofedMotion(pos.lat, pos.lng, pos.bearing, currentSpeed)
     }
 
     /**
      * 当前位置的海拔：基准海拔 ± 变化范围内随地形起伏，叠加随机强度对应的缓慢漂移（见 [AltitudeModel]），
      * 各进程对同一时刻给出一致的值。旧版配置没有变化范围字段时，按随机强度的漂移幅度处理。
+     * [now] 必传（无缺省裸墙钟），路线模式应传与坐标通道相同的锚定时刻（effectiveSessionNow），
+     * 保证海拔与坐标/速度不在两个时间基上。
      */
-    fun realisticAltitude(config: JSONObject, now: Long = System.currentTimeMillis()): Double {
+    fun realisticAltitude(config: JSONObject, now: Long): Double {
         val base = config.optDouble("altitude", 25.0)
         val drift = MotionRealism.Level.fromId(config.optInt("realism_level", MotionRealism.Level.OFF.id)).altitudeAmplitudeM
         val variation = config.optDouble("altitude_variation_m", drift)

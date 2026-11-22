@@ -22,7 +22,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
 import kotlin.coroutines.resume
 
-@android.annotation.SuppressLint("MissingPermission", "NewApi")
+// NewApi 抑制已移除（B27-F3）：NR 相关调用全部由 SDK_INT >= Q 门控，
+// 保留文件级抑制只会掩盖 Q 以下对缺失类的引用
+@android.annotation.SuppressLint("MissingPermission")
 class EnvironmentScanner(private val context: Context) {
 
     // startScan / connectionInfo / ScanResult.SSID 在 minSdk 26 上没有可替代的 API，
@@ -181,8 +183,15 @@ class EnvironmentScanner(private val context: Context) {
                     is CellInfoLte -> {
                         obj.put("type", "LTE")
                         val id = cellInfo.cellIdentity
-                        obj.put("mcc", id.mccString?.toIntOrNull() ?: 460)
-                        obj.put("mnc", id.mncString?.toIntOrNull() ?: 0)
+                        // mccString/mncString 是 API 28 新增；26/27 回落到 int 版 getter（未知返回 MAX_VALUE）
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                            obj.put("mcc", id.mccString?.toIntOrNull() ?: 460)
+                            obj.put("mnc", id.mncString?.toIntOrNull() ?: 0)
+                        } else {
+                            val mcc = id.mcc
+                            obj.put("mcc", if (mcc == Int.MAX_VALUE || mcc == 0) 460 else mcc)
+                            obj.put("mnc", if (id.mnc == Int.MAX_VALUE) 0 else id.mnc)
+                        }
                         obj.put("tac", id.tac)
                         obj.put("ci", id.ci)
                         obj.put("pci", id.pci)
@@ -193,8 +202,14 @@ class EnvironmentScanner(private val context: Context) {
                     is CellInfoGsm -> {
                         obj.put("type", "GSM")
                         val id = cellInfo.cellIdentity
-                        obj.put("mcc", id.mccString?.toIntOrNull() ?: 460)
-                        obj.put("mnc", id.mncString?.toIntOrNull() ?: 0)
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                            obj.put("mcc", id.mccString?.toIntOrNull() ?: 460)
+                            obj.put("mnc", id.mncString?.toIntOrNull() ?: 0)
+                        } else {
+                            val mcc = id.mcc
+                            obj.put("mcc", if (mcc == Int.MAX_VALUE || mcc == 0) 460 else mcc)
+                            obj.put("mnc", if (id.mnc == Int.MAX_VALUE) 0 else id.mnc)
+                        }
                         obj.put("lac", id.lac)
                         obj.put("cid", id.cid)
                         val signal = cellInfo.cellSignalStrength
@@ -204,26 +219,19 @@ class EnvironmentScanner(private val context: Context) {
                     is CellInfoWcdma -> {
                         obj.put("type", "WCDMA")
                         val id = cellInfo.cellIdentity
-                        obj.put("mcc", id.mccString?.toIntOrNull() ?: 460)
-                        obj.put("mnc", id.mncString?.toIntOrNull() ?: 0)
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                            obj.put("mcc", id.mccString?.toIntOrNull() ?: 460)
+                            obj.put("mnc", id.mncString?.toIntOrNull() ?: 0)
+                        } else {
+                            val mcc = id.mcc
+                            obj.put("mcc", if (mcc == Int.MAX_VALUE || mcc == 0) 460 else mcc)
+                            obj.put("mnc", if (id.mnc == Int.MAX_VALUE) 0 else id.mnc)
+                        }
                         obj.put("lac", id.lac)
                         obj.put("cid", id.cid)
                         obj.put("psc", id.psc)
                         val signal = cellInfo.cellSignalStrength
                         obj.put("dbm", signal.dbm)
-                    }
-
-                    is CellInfoNr -> {
-                        obj.put("type", "NR")
-                        val id = cellInfo.cellIdentity as? android.telephony.CellIdentityNr
-                        obj.put("mcc", id?.mccString?.toIntOrNull() ?: 460)
-                        obj.put("mnc", id?.mncString?.toIntOrNull() ?: 0)
-                        obj.put("tac", id?.tac ?: Int.MAX_VALUE)
-                        obj.put("nci", id?.nci ?: Long.MAX_VALUE)
-                        obj.put("pci", id?.pci ?: Int.MAX_VALUE)
-                        val signal =
-                            cellInfo.cellSignalStrength as? android.telephony.CellSignalStrengthNr
-                        obj.put("dbm", signal?.dbm ?: 0)
                     }
 
                     is CellInfoCdma -> {
@@ -235,7 +243,25 @@ class EnvironmentScanner(private val context: Context) {
                         val signal = cellInfo.cellSignalStrength
                         obj.put("dbm", signal.dbm)
                     }
+
+                    // API<29 设备上 instanceof CellInfoNr 会触发 NoClassDefFoundError 且逃过 catch(Exception)：
+                    // Q 以下直接短路进 else 分支（B27-F3）
+                    else -> {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && cellInfo is CellInfoNr) {
+                            obj.put("type", "NR")
+                            val id = cellInfo.cellIdentity as? android.telephony.CellIdentityNr
+                            obj.put("mcc", id?.mccString?.toIntOrNull() ?: 460)
+                            obj.put("mnc", id?.mncString?.toIntOrNull() ?: 0)
+                            obj.put("tac", id?.tac ?: Int.MAX_VALUE)
+                            obj.put("nci", id?.nci ?: Long.MAX_VALUE)
+                            obj.put("pci", id?.pci ?: Int.MAX_VALUE)
+                            val signal =
+                                cellInfo.cellSignalStrength as? android.telephony.CellSignalStrengthNr
+                            obj.put("dbm", signal?.dbm ?: 0)
+                        }
+                    }
                 }
+
                 jsonArray.put(obj)
             }
         } catch (e: Exception) {
@@ -258,17 +284,19 @@ class EnvironmentScanner(private val context: Context) {
 
         try {
             suspendCancellableCoroutine<Unit> { cont ->
+                // resultsList 加锁保护：回调线程与转换线程并发访问（B27-F4）
                 val resultsList = mutableListOf<ScanResult>()
+                val resultsLock = Any()
                 val callback = object : ScanCallback() {
                     override fun onScanResult(callbackType: Int, result: ScanResult?) {
                         if (result != null) {
-                            resultsList.add(result)
+                            synchronized(resultsLock) { resultsList.add(result) }
                         }
                     }
 
                     override fun onBatchScanResults(results: MutableList<ScanResult>?) {
                         if (results != null) {
-                            resultsList.addAll(results)
+                            synchronized(resultsLock) { resultsList.addAll(results) }
                         }
                     }
 
@@ -279,32 +307,44 @@ class EnvironmentScanner(private val context: Context) {
                 // 开始扫描
                 scanner.startScan(callback)
 
-                // 2 秒后停止扫描；绑定到外层挂起协程的 context，避免脱离生命周期成为孤儿协程
+                // 2 秒后停止扫描；绑定到外层挂起协程的 context，避免脱离生命周期成为孤儿协程。
+                // JSON 转换与 resume 放进 try/finally：扫描异常时也必须恢复协程（B27-F4）
                 kotlinx.coroutines.CoroutineScope(cont.context).launch {
                     delay(2000)
+                    var resumed = false
                     try {
-                        scanner.stopScan(callback)
-                    } catch (e: Exception) {
-                    }
-
-                    // 去重并转换为 JSON
-                    val deduped = resultsList.distinctBy { it.device.address }
-                    deduped.forEach { res ->
-                        val obj = JSONObject()
-                        obj.put("address", res.device.address)
-                        obj.put("name", res.device.name ?: "")
-                        obj.put("rssi", res.rssi)
-
-                        // 如果可用，解析扫描记录的字节
-                        val recordBytes = res.scanRecord?.bytes
-                        if (recordBytes != null) {
-                            val hexString = recordBytes.joinToString("") { "%02X".format(it) }
-                            obj.put("scanRecordHex", hexString)
+                        try {
+                            scanner.stopScan(callback)
+                        } catch (e: Exception) {
                         }
-                        jsonArray.put(obj)
-                    }
-                    if (cont.isActive) {
-                        cont.resume(Unit)
+
+                        // 去重并转换为 JSON
+                        val snapshot = synchronized(resultsLock) { resultsList.toList() }
+                        val deduped = snapshot.distinctBy { it.device.address }
+                        deduped.forEach { res ->
+                            val obj = JSONObject()
+                            obj.put("address", res.device.address)
+                            obj.put("name", res.device.name ?: "")
+                            obj.put("rssi", res.rssi)
+
+                            // 如果可用，解析扫描记录的字节
+                            val recordBytes = res.scanRecord?.bytes
+                            if (recordBytes != null) {
+                                val hexString = recordBytes.joinToString("") { "%02X".format(it) }
+                                obj.put("scanRecordHex", hexString)
+                            }
+                            jsonArray.put(obj)
+                        }
+                    } catch (e: Exception) {
+                        // 部分数据优于整轮丢失：JSON 构建异常（如蓝牙栈重启时 device.name 抛
+                        // DeadObjectException）到此被吞掉，finally 里仍会 resume 已构建的部分数据，
+                        // 避免异常从 launch 子协程逃逸取消整个采集循环（B27-F4）
+                        e.printStackTrace()
+                    } finally {
+                        if (cont.isActive && !resumed) {
+                            resumed = true
+                            cont.resume(Unit)
+                        }
                     }
                 }
 

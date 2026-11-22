@@ -19,6 +19,12 @@ import kotlin.math.sqrt
  * 本模块使用Random.nextGaussian()生成均值为0、标准差为sigma的白噪声,其频谱为
  * 均匀分布(无单频峰),从信号特征层面与真实GPS漂移一致。同时对Accuracy(定位精度)和
  * Altitude(海拔高度)施加独立的高斯扰动,消除固定常数带来的机器生成痕迹。
+ *
+ * 并发与状态约束(B29-F2): 本 object 的漂移状态(driftLatMeters/driftLngMeters/
+ * accuracyDrift/altitudeDrift/lastCallTime)为进程级共享,所有模拟会话共用同一份
+ * 随机游走。两个公共入口已加 @Synchronized(锁为单例 monitor),消除对漂移状态的
+ * 无同步读改写竞态;但跨会话状态共享(污染)仍存在——如需会话隔离,调用侧应保证
+ * 同一时刻仅一个会话在模拟,或后续引入按会话创建的漂移状态实例传入入口。
  */
 object TrajectorySimulator {
     /** 地球半径(米) */
@@ -66,6 +72,7 @@ object TrajectorySimulator {
      * @param bearingDeg 初始方位角(度)
      * @param currentTime 当前时间戳
      */
+    @Synchronized
     fun calculateSimulatedLocation(
         baseLat: Double,
         baseLng: Double,
@@ -76,7 +83,7 @@ object TrajectorySimulator {
         enableJitter: Boolean = true
     ): SimulatedLocation {
         val elapsedSec = (currentTime - startTimestamp) / 1000.0
-        if (elapsedSec <= 0) return SimulatedLocation(baseLat, baseLng, 0f, bearingDeg, 5.0f, 0.0)
+        if (elapsedSec <= 0) return SimulatedLocation(baseLat, baseLng, 0f, bearingDeg, 5.0f, 10.0)
 
         val (speedMs, stepFreqHz, jitterRadius) = getModeParams(simModeName)
         val distance = speedMs * elapsedSec
@@ -137,6 +144,7 @@ object TrajectorySimulator {
      * @param simModeName 模拟模式
      * @param currentTime 当前时间戳
      */
+    @Synchronized
     fun calculateRoutePosition(
         points: List<RoutePoint>,
         startTimestamp: Long,
@@ -146,13 +154,13 @@ object TrajectorySimulator {
     ): SimulatedLocation {
         if (points.size < 2) {
             val p = points.firstOrNull() ?: RoutePoint(0.0, 0.0)
-            return SimulatedLocation(p.lat, p.lng, 0f, 0f, 5f, 0.0)
+            return SimulatedLocation(p.lat, p.lng, 0f, 0f, 5f, 10.0)
         }
 
         val elapsedSec = (currentTime - startTimestamp) / 1000.0
         if (elapsedSec <= 0) {
             val p = points.first()
-            return SimulatedLocation(p.lat, p.lng, 0f, 0f, 5f, 0.0)
+            return SimulatedLocation(p.lat, p.lng, 0f, 0f, 5f, 10.0)
         }
 
         val (speedMs, stepFreqHz, jitterRadius) = getModeParams(simModeName)
@@ -172,9 +180,14 @@ object TrajectorySimulator {
                 val nextI = if (i == points.size - 1) 0 else i + 1
                 haversineDistance(points[i], points[nextI]) + points[i].waitSec * speedMs
             }
-            if (fullLoopDistance > 0) {
-                remainingDist %= fullLoopDistance
+            // 退化路线防护（B29-F1）：全同点且 waitSec=0 时 fullLoopDistance==0、负 waitSec 主导时
+            // fullLoopDistance<=0 且 remainingDist 每圈净增、坐标含 NaN 时为 NaN（比较恒假）——
+            // 三种情况下 while(true) 的 remainingDist 永不净递减，永远 break 不出去，直接返回首点静止位置。
+            if (!fullLoopDistance.isFinite() || fullLoopDistance <= 0.0) {
+                val first = points.first()
+                return SimulatedLocation(first.lat, first.lng, 0f, 0f, 5f, 0.0)
             }
+            remainingDist %= fullLoopDistance
 
             var segStartIdx = 0
             while (true) {
@@ -286,7 +299,12 @@ object TrajectorySimulator {
         val accuracy = if (enableJitter) computeGaussianAccuracy(jitterRadius) else 5.0f
         val altitude = if (enableJitter) computeGaussianAltitude(stepFreqHz) else 10.0
 
-        return SimulatedLocation(lat, lng, speedMs.toFloat(), bearing.toFloat(), accuracy, altitude)
+        // 帧内一致性（B29-F2）：from==to 仅出现在停靠等待（fraction==0）、走完全程停留
+        // （fraction==1）与重合段，此时坐标已冻结，速度必须同步为 0，避免“坐标静止但速度非 0”。
+        // 正常移动段 from!=to，不受影响。
+        val speed = if (from == to) 0f else speedMs.toFloat()
+
+        return SimulatedLocation(lat, lng, speed, bearing.toFloat(), accuracy, altitude)
     }
 
     /**

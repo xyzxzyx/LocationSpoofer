@@ -11,8 +11,13 @@ import org.junit.Test
 class CollectionRouteMatcherTest {
     private val start = LatLng(30.0, 104.0)
     private val end = GeoMath.destination(start, 0.0, 1000.0)
-    private fun route(id: Long = 1) = CompleteCollectionRoute(
-        CollectionRouteRecord(id = id, name = "Route", pointsJson = Json.encodeToString(listOf(RoutePoint(start.lat, start.lng), RoutePoint(end.lat, end.lng)))),
+    private val defaultRoutePointsJson = Json.encodeToString(listOf(RoutePoint(start.lat, start.lng), RoutePoint(end.lat, end.lng)))
+    private fun route(
+        id: Long = 1,
+        pointsJson: String = defaultRoutePointsJson,
+        halfWidthM: Double = 50.0
+    ) = CompleteCollectionRoute(
+        CollectionRouteRecord(id = id, name = "Route", pointsJson = pointsJson, halfWidthM = halfWidthM),
         listOf(start, end).mapIndexed { index, p -> CompleteLocation(LocationRecord(id = index + id * 10, lat = p.lat, lng = p.lng, collectionRouteId = id)) }
     )
 
@@ -53,5 +58,31 @@ class CollectionRouteMatcherTest {
         assertEquals(2, restored.collectionRoutes.single().route.geometry().size)
         val old = Json.decodeFromString<LocationSpooferDataPackage>("{\"version\":3,\"locations\":[]}")
         assertTrue(old.collectionRoutes.isEmpty())
+    }
+
+    // 东西走向、贴近但未跨越反经线的路线：位置在反经线另一侧、距最近端点约 25m，包围盒粗筛不得误排除
+    @Test fun positionAcrossAntimeridianNearbyRouteStillMatches() {
+        val route = route(1, pointsJson = "[{\"lat\":30.0,\"lng\":179.99980},{\"lat\":30.0,\"lng\":179.99700}]")
+        val position = LatLng(30.0, -179.99990)
+        assertEquals(route, CollectionRouteMatcher.routeAt(listOf(route), position))
+    }
+
+    // 同一条反经线路线：位置距最近端点约 430m（走廊 50m 外）不得误匹配
+    @Test fun positionAcrossAntimeridianFarOutsideCorridorDoesNotMatch() {
+        val route = route(1, pointsJson = "[{\"lat\":30.0,\"lng\":179.99980},{\"lat\":30.0,\"lng\":179.99700}]")
+        val position = LatLng(30.0, -179.99500)
+        assertNull(CollectionRouteMatcher.routeAt(listOf(route), position))
+    }
+
+    // pointsJson 相同但半宽不同的两条路线不能串用包围盒缓存：位置在东端点以东约 23m，
+    // 窄路线(2m)靠经度缺口排除；宽路线(50m)须用自身半宽外扩才能通过粗筛——若缓存键漏掉半宽，
+    // 宽路线复用窄路线的紧 padding 会被误排除。
+    @Test fun samePointsJsonDifferentHalfWidthUsesSeparateBounds() {
+        val pointsJson = "[{\"lat\":30.0,\"lng\":104.0},{\"lat\":30.0,\"lng\":104.001}]"
+        val position = LatLng(30.0, 104.00127)
+        val narrow = route(1, pointsJson = pointsJson, halfWidthM = 2.0)
+        val wide = route(2, pointsJson = pointsJson, halfWidthM = 50.0)
+        assertNull(CollectionRouteMatcher.routeAt(listOf(narrow), position))
+        assertEquals(2L, CollectionRouteMatcher.routeAt(listOf(wide), position)?.route?.id)
     }
 }

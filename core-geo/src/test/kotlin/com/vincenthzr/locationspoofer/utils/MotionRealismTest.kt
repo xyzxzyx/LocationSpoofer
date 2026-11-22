@@ -1,6 +1,5 @@
 package com.vincenthzr.locationspoofer.utils
 
-import java.util.Random
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -66,14 +65,13 @@ class MotionRealismTest {
     fun `procedural gait averages to gravity over whole cycles`() {
         for (speed in listOf(1.3, 3.2)) {
             val s = MotionRealism.Session(start, MotionRealism.Level.OFF, 0)
-            val rnd = Random(1)
             val n = 20_000
             var sx = 0.0
             var sy = 0.0
             var sz = 0.0
             for (i in 0 until n) {
                 val stepsFloat = i * 40.0 / n // 恰好 40 步 = 20 个完整跨步
-                val a = s.accelerometer(stepsFloat, speed, null, rnd)
+                val a = s.accelerometer(stepsFloat, speed, null)
                 sx += a[0]; sy += a[1]; sz += a[2]
             }
             assertEquals(0.0, sx / n, 0.05)
@@ -85,9 +83,8 @@ class MotionRealismTest {
     @Test
     fun `step impact strength differs between steps when randomness is on`() {
         val s = MotionRealism.Session(start, MotionRealism.Level.MEDIUM, 0)
-        val quiet = Random(0)
         // 关闭噪声的对照：同一相位、不同步序号，冲击峰值应当不同
-        val peaks = (0 until 6).map { step -> s.accelerometer(step.toDouble(), 1.4, null, quiet)[2] }
+        val peaks = (0 until 6).map { step -> s.accelerometer(step.toDouble(), 1.4, null)[2] }
         assertTrue(peaks.toSet().size > 1)
     }
 

@@ -26,6 +26,19 @@ class SpoofingServiceControllerImpl : SpoofingServiceController {
         }
     }
 
+    override fun reconfigureSession(context: Context, mockMode: Boolean) {
+        try {
+            context.startService(
+                Intent(context, SpoofingService::class.java).apply {
+                    action = SpoofingService.ACTION_RECONFIGURE
+                    putExtra(SpoofingService.EXTRA_MOCK_MODE, mockMode)
+                }
+            )
+        } catch (e: Throwable) {
+            e.printStackTrace()
+        }
+    }
+
     override fun stop(context: Context) {
         try {
             context.stopService(Intent(context, SpoofingService::class.java))

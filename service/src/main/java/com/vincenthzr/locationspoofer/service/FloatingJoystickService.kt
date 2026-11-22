@@ -95,6 +95,13 @@ class FloatingJoystickService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
     override fun onCreate() {
         super.onCreate()
+        // 没有"显示在其他应用上层"权限时 TYPE_APPLICATION_OVERLAY 的 addView 必抛
+        // BadTokenException/WindowManagerInvalidDisplayException：复位 isShowing 并直接退出
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            isShowing = false
+            stopSelf()
+            return
+        }
         isShowing = true
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
@@ -177,7 +184,15 @@ class FloatingJoystickService : Service(), LifecycleOwner, ViewModelStoreOwner, 
                 } }
             }
         }
-        windowManager.addView(composeView, params)
+        try {
+            windowManager.addView(composeView, params)
+        } catch (e: Exception) {
+            // 悬浮窗加不上去（权限被系统回收/异常窗口类型）：复位状态并退出，不能让异常崩掉服务进程
+            e.printStackTrace()
+            isShowing = false
+            composeView = null
+            stopSelf()
+        }
     }
 
     private fun moveWindow(dx: Float, dy: Float) {
@@ -200,8 +215,19 @@ class FloatingJoystickService : Service(), LifecycleOwner, ViewModelStoreOwner, 
 
     private fun saveRecording(name: String) {
         lifecycleScope.launch {
-            val saved = motionController.saveRecording(name)
-            if (saved) Toast.makeText(this@FloatingJoystickService, R.string.fj_saved_toast, Toast.LENGTH_SHORT).show()
+            // saveRecording 已把 DB 失败收敛为返回 false：失败时给可见提示，不再让未捕获异常崩进程
+            val saved = try {
+                motionController.saveRecording(name)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            if (saved) {
+                Toast.makeText(this@FloatingJoystickService, R.string.fj_saved_toast, Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this@FloatingJoystickService, R.string.fj_save_failed_toast, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

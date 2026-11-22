@@ -20,6 +20,7 @@
     <string name="fj_save">Save</string>
     <string name="fj_discard">Discard</string>
     <string name="fj_saved_toast">Route saved</string>
+    <string name="fj_save_failed_toast">Could not save route</string>
     <string name="spoofing_service_stop">Stop spoofing</string>
     <string name="mock_start_background_failed">No-root mode can only start with the app open; spoofing did not start</string>
     <string name="mock_process_frozen">The system paused this app, so spoofing was interrupted. Allow high background power use for this app in the system battery settings</string>

@@ -25,6 +25,9 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+        // 显式记录：MIGRATION_4_5 / MIGRATION_5_6 不可补——schema 历史不在仓库（B23-F1）。
+        // 4-6 之间不存在存量装机（该版本号从未发布），把兜底策略收窄为仅在降级时清库，
+        // 避免未来 schema bump 出现未登记迁移时静默清掉用户数据库。
         private val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE location_records ADD COLUMN placeName TEXT NOT NULL DEFAULT ''")
@@ -63,7 +66,9 @@ abstract class AppDatabase : RoomDatabase() {
                     "environment_database"
                 )
                     .addMigrations(MIGRATION_3_4, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
-                    .fallbackToDestructiveMigration(dropAllTables = false)
+                    // 只在降级（装了更高 schema 版本的旧 APK 回滚）时允许破坏性迁移；
+                    // 升级路径遇到未知迁移会直接报错而不是清库
+                    .fallbackToDestructiveMigrationOnDowngrade()
                     .build()
                 INSTANCE = instance
                 instance

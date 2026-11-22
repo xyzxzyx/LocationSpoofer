@@ -1,9 +1,11 @@
 package com.vincenthzr.locationspoofer.utils
 
 import com.vincenthzr.locationspoofer.data.model.RoutePoint
+import com.vincenthzr.locationspoofer.data.model.SimulatedLocation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicReference
 
 class TrajectorySimulatorTest {
 
@@ -133,15 +135,16 @@ class TrajectorySimulatorTest {
     }
 
     @Test
-    fun `calculateRoutePosition on a straight two-point route reaches the end point after enough time`() {
+    fun `calculateRoutePosition on a straight two-point route stops at the end point after enough time`() {
         val from = RoutePoint(22.0, 114.0)
         val to = RoutePoint(22.01, 114.0) // 正北方向，约 1.1km
         val points = listOf(from, to)
         val speedMs = 15.0 // DRIVING
 
-        // 给足够长的时间(远超过全程所需时间)，配合 stop_at_destination 语义之外的普通往返模式，
-        // calculateRoutePosition 本身没有 stop_at_destination 参数，非闭环路线会来回走(往返)，
-        // 所以这里只验证起点(t=0附近)与半程时间点大致落在 from/to 之间的合理范围内。
+        // 非闭环路线没有折返逻辑("走到终点后原路折返、来回往复"是 core-geo RoutePath.positionAt
+        // 的语义，不属于本函数)：实现走完全程后 from==to=lastPoint（非闭环分支 !found 路径），
+        // segLenFinal==0、interpDist==0，位置从此冻结在末点。
+        // 半程时间点：位置应落在 from/to 之间。
         val halfTimeMs = 40_000L // 40s * 15m/s = 600m，小于全程约1.1km，肯定还在 from->to 这一段上
         val result = TrajectorySimulator.calculateRoutePosition(
             points = points,
@@ -155,5 +158,58 @@ class TrajectorySimulatorTest {
         assertTrue(result.lat < to.lat)
         // 经度理论上不变(正北方向)
         assertEquals(from.lng, result.lng, 1e-6)
+
+        // 走完全程之后（15m/s × 200s = 3000m > 全程约1.1km）：位置精确冻结在末点而非折返。
+        // delta 1e-9（约0.1mm）仅吸收 toRadians/toDegrees 往返的浮点舍入；若实现被改为折返
+        // 语义或末点冻结被破坏，此断言会失败。
+        val endResult = TrajectorySimulator.calculateRoutePosition(
+            points = points,
+            startTimestamp = 0L,
+            simModeName = "DRIVING",
+            currentTime = 200_000L,
+            enableJitter = false
+        )
+        assertEquals(to.lat, endResult.lat, 1e-9)
+        assertEquals(to.lng, endResult.lng, 1e-9)
+        // 冻结段 from==to：速度必须同步为 0（帧内一致性，见 calculateRoutePosition 末尾
+        // "帧内一致性（B29-F2）"注释处），坐标静止而速度非 0 属于回归。
+        assertEquals(0f, endResult.speed)
+    }
+
+    @Test
+    fun `calculateRoutePosition with all points identical returns the first point at rest instead of hanging`() {
+        // 回归用例（HANDOFF P1-8 / B29-F1）：所有点坐标相同（>=2 个）、waitSec=0、speed>0(DRIVING)
+        // 的退化输入，历史上使 calculateRoutePosition 的 isLoop 分支 while(true) 永远 break 不出去
+        // （fullLoopDistance==0，remainingDist 每圈不减反增）而挂死。
+        // 生产侧防护位于 TrajectorySimulator.calculateRoutePosition isLoop 分支的
+        // "退化路线防护（B29-F1）"注释处（编写本用例时在 TrajectorySimulator.kt:183-189，
+        // 行号会随编辑漂移，以注释标记为准）：fullLoopDistance 非有限或 <=0 时直接返回首点静止位置。
+        // 用守护线程 + join 超时包一层：若该防护被回退，本断言在 5s 后以明确失败信号退出，
+        // 而不是把整个测试进程挂死（daemon 线程不会阻止 JVM 退出）。
+        val outcome = AtomicReference<SimulatedLocation?>()
+        val worker = Thread {
+            outcome.set(
+                TrajectorySimulator.calculateRoutePosition(
+                    points = listOf(RoutePoint(22.0, 114.0), RoutePoint(22.0, 114.0)),
+                    startTimestamp = 0L,
+                    simModeName = "DRIVING",
+                    currentTime = 60_000L,
+                    enableJitter = false
+                )
+            )
+        }
+        worker.isDaemon = true
+        worker.start()
+        worker.join(5_000)
+        assertTrue(
+            "calculateRoutePosition 在全同点退化输入上 5s 内未返回（疑似挂死）：" +
+                "isLoop 分支的\"退化路线防护（B29-F1）\"可能被回退，见 TrajectorySimulator.kt",
+            !worker.isAlive
+        )
+        // 防护路径不做三角函数插值，坐标必须逐位精确等于首点，且是静止位置（speed==0）
+        val result = outcome.get()!!
+        assertEquals(22.0, result.lat, 0.0)
+        assertEquals(114.0, result.lng, 0.0)
+        assertEquals(0f, result.speed)
     }
 }

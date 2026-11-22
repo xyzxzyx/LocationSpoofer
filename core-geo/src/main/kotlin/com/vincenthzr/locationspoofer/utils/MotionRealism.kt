@@ -51,6 +51,8 @@ object MotionRealism {
     private const val SPEED_SALT = 0x5EED5EEDL
     private const val CADENCE_SALT = 0x0CADE0CEL
     private const val STEP_SALT = 0x57E9057EL
+    /** 加速度计传感器噪声的派生盐：与步幅盐分离，噪声与力度互不相关 */
+    private const val SENSOR_NOISE_SALT = 0x4E015E51L
 
     /**
      * 若干个周期、相位随机的正弦叠加成的平滑噪声，取值范围 [-1, 1]。
@@ -115,12 +117,15 @@ object MotionRealism {
         /**
          * 加速度计读数（含重力，m/s²），坐标约定：Z 竖直、Y 前后、X 左右。
          * 有录制的步态模板时按模板回放，否则用内置的步行 / 跑步波形；两者都会叠加逐步的力度差异和传感器噪声。
+         *
+         * 传感器噪声为确定性 hashUnit（B32-F4）：hashUnit(startTimestamp xor salt, stepIndex, axis)
+         * ——跨进程一致性契约要求同一 (会话, 步, 轴) 在 App 进程与 system_server 得到同一噪声值；
+         * java.util.Random 现场抽样做不到（两进程随机流独立），故签名不接受任何 Random。
          */
         fun accelerometer(
             stepsFloat: Double,
             speed: Double,
-            template: GaitTemplate?,
-            noise: Random
+            template: GaitTemplate?
         ): FloatArray {
             val stepIndex = floor(stepsFloat).toLong()
             val stepPhase = stepsFloat - stepIndex
@@ -131,7 +136,11 @@ object MotionRealism {
                 proceduralGait(stepPhase, stepsFloat, stepIndex, speed, strength)
             }
             if (level.sensorNoise > 0) {
-                for (i in 0..2) out[i] += (noise.nextGaussian() * level.sensorNoise).toFloat()
+                for (i in 0..2) {
+                    // [-1,1) 零均值伪随机：hashUnit ∈ [0,1)，两轴间相互独立
+                    val u = hashUnit(startTimestamp xor SENSOR_NOISE_SALT, stepIndex * 3 + i)
+                    out[i] += ((u * 2.0 - 1.0) * level.sensorNoise).toFloat()
+                }
             }
             return out
         }

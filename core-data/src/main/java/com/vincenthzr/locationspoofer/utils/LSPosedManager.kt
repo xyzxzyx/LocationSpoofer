@@ -45,6 +45,10 @@ class LSPosedManager {
             } catch (e: Exception) {
                 AppInfoItem(info.packageName, info.packageName, false)
             }
-        }.sortedBy { it.appName }
+        }
+        // 按包名去重：OEM 应用分身/双开/多用户合并等异常环境可能返回重复包名，
+        // 重复包名流入 LazyColumn items(key = packageName) 会导致整页组合崩溃
+        .distinctBy { it.packageName }
+        .sortedBy { it.appName }
     }
 }

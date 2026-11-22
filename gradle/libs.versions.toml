@@ -18,6 +18,7 @@ googleMaps = "20.0.0"
 playServicesLocation = "21.2.0"
 places = "6.0.2"
 room = "2.8.4"
+securityCrypto = "1.1.0"
 kotlinxSerializationJson = "1.11.0"
 kotlinMetadata = "2.4.0"
 miuix = "0.9.3"
@@ -61,6 +62,7 @@ androidx-material-icons-extended = { group = "androidx.compose.material", name =
 room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
 room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
 room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
+androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 miuix-ui = { group = "top.yukonga.miuix.kmp", name = "miuix-ui-android", version.ref = "miuix" }
 miuix-blur = { group = "top.yukonga.miuix.kmp", name = "miuix-blur-android", version.ref = "miuix" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }

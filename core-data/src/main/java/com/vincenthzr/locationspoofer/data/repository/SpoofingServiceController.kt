@@ -12,6 +12,12 @@ interface SpoofingServiceController {
     val isRunning: Boolean
     /** [mockMode] 为 true 时服务自己通过系统"模拟位置"接口持续推送位置（免 Root 模式） */
     fun startForeground(context: Context, lat: Double, lng: Double, mockMode: Boolean)
+
+    /**
+     * 会话已在跑时按新的模式设定切换推送分支：mock=true 登记测试定位源并推送，false 停掉推送。
+     * 用于绑定对账纠正窗口期登记错的模式，不动前台通知与服务生命周期。
+     */
+    fun reconfigureSession(context: Context, mockMode: Boolean)
     fun stop(context: Context)
 
     /** 悬浮摇杆当前是否显示 */

@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- B35-F2/B35-F3：SpoofingControlReceiver 的 START/STOP 广播控制权保护。
+         自定义 signature 级权限：只有与本项目使用同一签名密钥的应用才能持有，
+         任意第三方应用的广播在系统侧即被丢弃，不会进入 receiver 的 onReceive。
+         外部自动化应用的授权方式见 README「自动化（Tasker / MacroDroid）」章节。 -->
+    <permission
+        android:name="com.vincenthzr.locationspoofer.permission.CONTROL_SPOOFING"
+        android:protectionLevel="signature" />
+
     <application>
         <service
             android:name=".SpoofingService"
@@ -14,7 +22,8 @@
             android:exported="false" />
         <receiver
             android:name=".SpoofingControlReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="com.vincenthzr.locationspoofer.permission.CONTROL_SPOOFING">
             <intent-filter>
                 <action android:name="com.vincenthzr.locationspoofer.START" />
                 <action android:name="com.vincenthzr.locationspoofer.STOP" />

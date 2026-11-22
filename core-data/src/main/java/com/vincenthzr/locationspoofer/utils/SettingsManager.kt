@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.vincenthzr.locationspoofer.data.model.RoutePoint
 import com.vincenthzr.locationspoofer.data.model.SavedLocation
 import com.vincenthzr.locationspoofer.data.model.SavedRoute
+import com.vincenthzr.locationspoofer.data.security.SecureTokenStore
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -35,6 +36,9 @@ class SettingsManager(context: Context) {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+
+    /** 环境数据源 Token 的加密存储（B11-F3）：不再落 app_settings 明文，见 [SecureTokenStore] */
+    private val secureTokenStore = SecureTokenStore(context)
 
     init {
         // 自动升级迁移：
@@ -69,17 +73,24 @@ class SettingsManager(context: Context) {
         get() = prefs.getString("baidu_api_key", "") ?: ""
         set(value) = prefs.edit().putString("baidu_api_key", value).apply()
 
+    /** 百度个性化地图样式 ID（B3-F4）：与创建它的账号 ak 绑定，必须随百度 ak 一并配置才有暗色效果 */
+    var baiduCustomStyleId: String
+        get() = prefs.getString("baidu_custom_style_id", "") ?: ""
+        set(value) = prefs.edit().putString("baidu_custom_style_id", value).apply()
+
     var googleApiKey: String
         get() = prefs.getString("google_api_key", "") ?: ""
         set(value) = prefs.edit().putString("google_api_key", value).apply()
 
+    /** WiGLE "Encoded for use"（Basic 凭据）：加密存储（B11-F3），旧明文值由 SecureTokenStore 迁移 */
     var wigleApiToken: String
-        get() = prefs.getString("wigle_api_token", "") ?: ""
-        set(value) = prefs.edit().putString("wigle_api_token", value).apply()
+        get() = secureTokenStore.getWigleToken()
+        set(value) = secureTokenStore.setWigleToken(value)
 
+    /** OpenCellID API Token：加密存储（B11-F3），旧明文值由 SecureTokenStore 迁移 */
     var opencellidApiToken: String
-        get() = prefs.getString("opencellid_api_token", "") ?: ""
-        set(value) = prefs.edit().putString("opencellid_api_token", value).apply()
+        get() = secureTokenStore.getOpencellidToken()
+        set(value) = secureTokenStore.setOpencellidToken(value)
 
     var mapType: String
         get() = prefs.getString("map_type", "NORMAL") ?: "NORMAL"
@@ -106,13 +117,61 @@ class SettingsManager(context: Context) {
         get() = prefs.getBoolean("is_spoofing_active", false)
         set(value) = prefs.edit().putBoolean("is_spoofing_active", value).apply()
 
-    var lastSpoofedLat: String
-        get() = prefs.getString("last_spoofed_lat", "0") ?: "0"
-        set(value) = prefs.edit().putString("last_spoofed_lat", value).apply()
+    /**
+     * 上一次（或当前）会话实际生效的模拟模式：true = 免 Root（系统模拟位置接口），false = Root（Hook）。
+     * 开机/外部启动窗口内 XposedModuleStatus.isModuleActive 还是瞬时未绑定值，不能用来判定
+     * 恢复会话该走哪种模式；恢复路径改读这里持久化的"上次会话实际模式"。
+     * 与坐标一起在 [setLastSpoofedPosition] 里原子落盘，停止时清空。
+     */
+    var lastSessionMockMode: Boolean?
+        get() = when (prefs.getString("last_session_mock_mode", null)) {
+            "mock" -> true
+            "root" -> false
+            else -> null
+        }
+        set(value) = prefs.edit()
+            .putString("last_session_mock_mode", when (value) {
+                true -> "mock"
+                false -> "root"
+                null -> null
+            })
+            .apply()
 
-    var lastSpoofedLng: String
-        get() = prefs.getString("last_spoofed_lng", "0") ?: "0"
-        set(value) = prefs.edit().putString("last_spoofed_lng", value).apply()
+    /**
+     * 起点 lat/lng 的一次性成对快照读：先读 lat 后读 lng 各取一次后成对返回。
+     * 调用方拿到的是相邻两次读取的成对结果，消除调用侧两次独立 getter 之间被并发
+     * 批量写入（[setLastSpoofedPosition] / [clearLastSpoofedSession]）插入的
+     * "A 会话纬度 + B 会话经度"撕裂窗口。键恒有值（未写入过时默认 "0"），恒为非空
+     * Pair；"0" 的语义由调用方按需处理（如 LocationRepository 的非有限回退）。
+     * 写路径只有 [setLastSpoofedPosition] 的单 Editor 批量事务，无单 key setter 可绕过。
+     */
+    fun getLastSpoofedPosition(): Pair<String, String> {
+        val lat = prefs.getString("last_spoofed_lat", "0") ?: "0"
+        val lng = prefs.getString("last_spoofed_lng", "0") ?: "0"
+        return lat to lng
+    }
+
+    /**
+     * lastSpoofedLat/Lng 的原子合成写：两条记录由单个 Editor 批量 apply() 一次落盘
+     * （一次 SharedPreferences 事务，等效原子）。
+     * 单独的 apply 各自异步提交，进程在两次写之间被杀会留下"半个坐标对"；
+     * 合成后起点恢复不再拿到 lat 新/lng 旧的错位组合。
+     */
+    fun setLastSpoofedPosition(lat: Double, lng: Double) {
+        prefs.edit()
+            .putString("last_spoofed_lat", lat.toString())
+            .putString("last_spoofed_lng", lng.toString())
+            .apply()
+    }
+
+    /** 会话结束/异常收尾时连同坐标一起清掉，恢复路径不再看到陈旧的模式记录 */
+    fun clearLastSpoofedSession() {
+        prefs.edit()
+            .remove("last_session_mock_mode")
+            .putString("last_spoofed_lat", "0")
+            .putString("last_spoofed_lng", "0")
+            .apply()
+    }
 
     var mockWifi: Boolean
         get() = prefs.getBoolean("mock_wifi", true)
@@ -246,12 +305,16 @@ class SettingsManager(context: Context) {
         try {
             val jsonArray = JSONArray(jsonString)
             for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
+                // 逐条容错（opt）：坏条目跳过，不再因单条脏记录丢掉整张收藏表
+                val obj = jsonArray.optJSONObject(i) ?: continue
+                val lat = obj.optDouble("lat", Double.NaN)
+                val lng = obj.optDouble("lng", Double.NaN)
+                if (!lat.isFinite() || !lng.isFinite()) continue
                 list.add(
                     SavedLocation(
                         name = obj.optString("name", ""),
-                        lat = obj.optDouble("lat", 0.0),
-                        lng = obj.optDouble("lng", 0.0),
+                        lat = lat,
+                        lng = lng,
                         wifiJson = obj.optString("wifiJson", "[]"),
                         cellJson = obj.optString("cellJson", "[]"),
                         bluetoothJson = obj.optString("bluetoothJson", "[]"),
@@ -279,35 +342,99 @@ class SettingsManager(context: Context) {
         return a.name == b.name && a.lat == b.lat && a.lng == b.lng
     }
 
+    /**
+     * 收藏表读改写的互斥锁：本类所有写入口（addSavedLocation/removeSavedLocation/
+     * saveLocationList）与下方复合原子 API（updateSavedLocations/mergeSavedLocations）
+     * 的单次调用都在锁内完成"读整表 → 修改 → 写回"，入口互相之间整体串行，
+     * 防止两个并发写各自基于旧快照互相覆盖丢条目。
+     *
+     * 注意：锁只串行化"经过本类入口"的读写。调用方在锁外自行 getSavedLocations() 取快照、
+     * 内存改完再经入口写回的复合读改写（导入合并 applyImportPackage、收藏切换
+     * toggleCollectedLocationFavorite、按来源删收藏 removeFavoriteBySourceLocationId、
+     * syncFavoriteCoordinateIfExists 的读→删→加），其快照读取不在锁内，与收藏写并发时
+     * 后写者仍会整表覆盖前写者丢条目——这类调用方必须整体迁移到下方复合 API，
+     * 让整个读-合并-写都落进这把锁，才能真正串行。
+     */
+    private val savedLocationsLock = Any()
+
     fun addSavedLocation(location: SavedLocation) {
-        val list = getSavedLocations().toMutableList()
-        list.removeAll { isSameSavedLocation(it, location) }
-        list.add(location)
-        saveLocationList(list)
+        synchronized(savedLocationsLock) {
+            val list = getSavedLocations().toMutableList()
+            list.removeAll { isSameSavedLocation(it, location) }
+            list.add(location)
+            saveLocationList(list)
+        }
     }
 
     fun removeSavedLocation(location: SavedLocation) {
-        val list = getSavedLocations().toMutableList()
-        list.removeAll { isSameSavedLocation(it, location) }
-        saveLocationList(list)
+        synchronized(savedLocationsLock) {
+            val list = getSavedLocations().toMutableList()
+            list.removeAll { isSameSavedLocation(it, location) }
+            saveLocationList(list)
+        }
     }
 
     fun saveLocationList(list: List<SavedLocation>) {
-        val jsonArray = JSONArray()
-        list.forEach {
-            val obj = JSONObject()
-            obj.put("name", it.name)
-            obj.put("lat", it.lat)
-            obj.put("lng", it.lng)
-            obj.put("wifiJson", it.wifiJson)
-            obj.put("cellJson", it.cellJson)
-            obj.put("bluetoothJson", it.bluetoothJson)
-            if (it.sourceLocationId != null) {
-                obj.put("sourceLocationId", it.sourceLocationId)
+        synchronized(savedLocationsLock) {
+            val jsonArray = JSONArray()
+            list.forEach {
+                val obj = JSONObject()
+                obj.put("name", it.name)
+                obj.put("lat", it.lat)
+                obj.put("lng", it.lng)
+                obj.put("wifiJson", it.wifiJson)
+                obj.put("cellJson", it.cellJson)
+                obj.put("bluetoothJson", it.bluetoothJson)
+                if (it.sourceLocationId != null) {
+                    obj.put("sourceLocationId", it.sourceLocationId)
+                }
+                jsonArray.put(obj)
             }
-            jsonArray.put(obj)
+            prefs.edit().putString("saved_locations", jsonArray.toString()).apply()
         }
-        prefs.edit().putString("saved_locations", jsonArray.toString()).apply()
+    }
+
+    /**
+     * 复合原子 API（B28-F4）：整个"读整表 → [transform] 修改 → 写回"都在
+     * [savedLocationsLock] 内一次完成，消除调用方在锁外拿快照、内存改完再写回的
+     * 跨多次加锁调用的复合读改写竞态（后写者整表覆盖前写者丢条目）。
+     * transform 收到锁内当前整表的可变副本，直接在其上增删改；返回前统一落盘。
+     * transform 抛异常时异常向上传播且不写回，表保持原值。
+     * 调用方：导入合并、收藏切换 toggleCollectedLocationFavorite、
+     * syncFavoriteCoordinateIfExists、removeFavoriteBySourceLocationId 等复合读改写整体迁移至此。
+     */
+    fun updateSavedLocations(transform: (MutableList<SavedLocation>) -> Unit) {
+        synchronized(savedLocationsLock) {
+            val list = getSavedLocations().toMutableList()
+            transform(list)
+            saveLocationList(list)
+        }
+    }
+
+    /**
+     * 原子合并（B28-F4）：[toAdd] 中不与现有收藏重复（按 [isSame] 判定）的才追加，
+     * 整个"读整表 → 查重 → 追加 → 写回"在 [savedLocationsLock] 内一次完成。
+     * 返回实际新增的条目（已存在的不重复写入）；没有新增时不落盘、表保持原值。
+     * 调用方：导入合并 applyImportPackage（此前读在锁外，与主线程收藏写并发会丢收藏）。
+     */
+    fun mergeSavedLocations(
+        toAdd: List<SavedLocation>,
+        isSame: (SavedLocation, SavedLocation) -> Boolean
+    ): List<SavedLocation> {
+        synchronized(savedLocationsLock) {
+            val list = getSavedLocations().toMutableList()
+            val added = mutableListOf<SavedLocation>()
+            toAdd.forEach { loc ->
+                if (list.none { isSame(it, loc) }) {
+                    list.add(loc)
+                    added.add(loc)
+                }
+            }
+            if (added.isNotEmpty()) {
+                saveLocationList(list)
+            }
+            return added
+        }
     }
 
     fun getSavedRoutes(): List<SavedRoute> {
@@ -316,13 +443,22 @@ class SettingsManager(context: Context) {
         try {
             val jsonArray = JSONArray(jsonString)
             for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
-                val pointsArray = obj.getJSONArray("points")
-                val points = (0 until pointsArray.length()).map { j ->
-                    val p = pointsArray.getJSONObject(j)
-                    RoutePoint(p.getDouble("lat"), p.getDouble("lng"))
+                // 逐条容错：一条坏记录只丢自己，不再整表解析失败返回空
+                val obj = jsonArray.optJSONObject(i) ?: continue
+                val pointsArray = obj.optJSONArray("points") ?: continue
+                val name = obj.optString("name", "")
+                if (name.isBlank()) continue
+                val points = (0 until pointsArray.length()).mapNotNull { j ->
+                    val p = pointsArray.optJSONObject(j) ?: return@mapNotNull null
+                    val lat = p.optDouble("lat", Double.NaN)
+                    val lng = p.optDouble("lng", Double.NaN)
+                    if (!lat.isFinite() || !lng.isFinite()) return@mapNotNull null
+                    // 回读红绿灯停留秒数（B17-F6）：与 saveRouteList 的 wait_sec 持久化对应，缺失按 0
+                    val wait = p.optDouble("wait_sec", 0.0).takeIf { it.isFinite() } ?: 0.0
+                    RoutePoint(lat, lng, wait)
                 }
-                list.add(SavedRoute(obj.getString("name"), points))
+                if (points.isEmpty()) continue
+                list.add(SavedRoute(name = name, points = points))
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -330,34 +466,50 @@ class SettingsManager(context: Context) {
         return list
     }
 
+    /**
+     * 路线表读改写的互斥锁（B28-F4 (b)）：与收藏路径同模式。addSavedRoute/removeSavedRoute
+     * 的"读整表 → 增/删 → 写回"必须整体在锁内完成——只锁三个入口的各自单次调用挡不住
+     * 复合读改写竞态。当前路线 prefs 增删无存活调用方（UI 实际走 Room），属一致性加固。
+     */
+    private val savedRoutesLock = Any()
+
     fun addSavedRoute(route: SavedRoute) {
-        val list = getSavedRoutes().toMutableList()
-        list.add(route)
-        saveRouteList(list)
+        synchronized(savedRoutesLock) {
+            val list = getSavedRoutes().toMutableList()
+            list.add(route)
+            saveRouteList(list)
+        }
     }
 
     fun removeSavedRoute(route: SavedRoute) {
-        val list = getSavedRoutes().toMutableList()
-        list.removeAll { it.name == route.name }
-        saveRouteList(list)
+        synchronized(savedRoutesLock) {
+            val list = getSavedRoutes().toMutableList()
+            // 按整体相等（name+points）精确删除，不再按 name 全删：同名路线不会被误伤
+            list.removeAll { it == route }
+            saveRouteList(list)
+        }
     }
 
     private fun saveRouteList(list: List<SavedRoute>) {
-        val jsonArray = JSONArray()
-        list.forEach { route ->
-            val obj = JSONObject()
-            obj.put("name", route.name)
-            val pointsArray = JSONArray()
-            route.points.forEach { p ->
-                val pObj = JSONObject()
-                pObj.put("lat", p.lat)
-                pObj.put("lng", p.lng)
-                pointsArray.put(pObj)
+        synchronized(savedRoutesLock) {
+            val jsonArray = JSONArray()
+            list.forEach { route ->
+                val obj = JSONObject()
+                obj.put("name", route.name)
+                val pointsArray = JSONArray()
+                route.points.forEach { p ->
+                    val pObj = JSONObject()
+                    pObj.put("lat", p.lat)
+                    pObj.put("lng", p.lng)
+                    // 红绿灯停留秒数随路线持久化（B17-F6），回读见 getSavedRoutes
+                    pObj.put("wait_sec", p.waitSec)
+                    pointsArray.put(pObj)
+                }
+                obj.put("points", pointsArray)
+                jsonArray.put(obj)
             }
-            obj.put("points", pointsArray)
-            jsonArray.put(obj)
+            prefs.edit().putString("saved_routes", jsonArray.toString()).apply()
         }
-        prefs.edit().putString("saved_routes", jsonArray.toString()).apply()
     }
 
     fun getAppCoordinateSystems(): Map<String, String> {
@@ -366,7 +518,12 @@ class SettingsManager(context: Context) {
         try {
             val jsonObj = JSONObject(jsonString)
             for (key in jsonObj.keys()) {
-                map[key] = jsonObj.getString(key)
+                // 历史版本/导入数据可能残留 "AUTO" 条目：hook 侧对 "AUTO" 与缺省同等处理，
+                // 留着只会让 UI 把它计为"已自定义"。读取时过滤，保证 containsKey 恒为非默认自定义配置
+                val value = jsonObj.getString(key)
+                if (value != "AUTO") {
+                    map[key] = value
+                }
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -376,8 +533,22 @@ class SettingsManager(context: Context) {
 
     fun setAppCoordinateSystems(map: Map<String, String>) {
         val jsonObj = JSONObject()
-        map.forEach { (k, v) -> jsonObj.put(k, v) }
+        map.forEach { (k, v) ->
+            // "AUTO" 与未配置在 hook 侧（CoordinateConverter）完全等价，绝不持久化该值，
+            // 保证 UI 侧 containsKey 恒为"非默认的自定义配置"（导入数据同样过滤）
+            if (v != "AUTO") {
+                jsonObj.put(k, v)
+            }
+        }
         prefs.edit().putString("app_coordinate_systems", jsonObj.toString()).apply()
+    }
+
+    /** 移除单个包名的坐标系映射（恢复"未配置"状态）；整个键不存在时视为已移除 */
+    fun removeAppCoordinateSystem(packageName: String) {
+        val map = getAppCoordinateSystems().toMutableMap()
+        if (map.remove(packageName) != null || prefs.contains("app_coordinate_systems")) {
+            setAppCoordinateSystems(map)
+        }
     }
 
     /** system_server 级定位 Hook（实验性）里被勾选生效的目标 App 包名集合 */

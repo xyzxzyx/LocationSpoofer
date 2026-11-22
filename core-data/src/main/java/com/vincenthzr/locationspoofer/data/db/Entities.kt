@@ -10,6 +10,15 @@ import androidx.room.Embedded
 import androidx.room.Relation
 import com.vincenthzr.locationspoofer.data.model.SavedLocation
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+/**
+ * 单条路线 pointsJson 的点数上限（B23-F4）：collection_routes / saved_routes 落库前超出即均匀抽稀。
+ * 无界 pointsJson 会让选中/重放该路线时在主线程做 O(n) JSON 解析（CollectionRouteGeometry.geometry()
+ * 以完整 pointsJson 为 key 做 LRU 缓存）与 RoutePath 构建，可 ANR/OOM。
+ * 与 app-ui 导入侧的 IMPORT_MAX_ROUTE_POINTS、LocationRepository.MAX_PERSISTED_ROUTE_POINTS 同口径。
+ */
+const val MAX_ROUTE_POINTS = 10_000
 
 @Serializable
 @Entity(
@@ -265,6 +274,8 @@ data class ExportedSettings(
     val satelliteCount: String = "",
     val mapType: String = "",
     val mapEngine: String = "",
+    // 百度个性化样式 ID（B3-F4）：不是凭据，但与百度 ak 同账号绑定，暗色模式要用，随数据包走
+    val baiduCustomStyleId: String? = null,
     // 以下是 4.0.0 起加入导出的设置，旧文件里没有，为 null 时导入保持本机原值
     val realismLevel: Int? = null,
     val speedFluctuationPct: Int? = null,
@@ -311,3 +322,24 @@ data class LocationSpooferDataPackage(
     val settings: ExportedSettings? = null,
     val apiKeys: ExportedApiKeys? = null
 )
+
+/**
+ * 数据包导出/导入共享的 Json 配置（单一来源）：生产侧 app-ui 的 MainViewModelDataIO
+ * （exportEnvironmentData / parseImportPackageInternal）与本包的契约测试
+ * LocationSpooferDataPackageTest 直接引用这两个常量。
+ * 此前生产与测试各自维护一份手工复制的配置，生产侧一旦调整（如去掉 encodeDefaults/prettyPrint），
+ * 契约测试（"未勾选密钥不得出现在导出 JSON"等）仍测自己的副本并照常通过，锁不住隐私契约。
+ * 收敛后测试随生产配置的任何改动立即重新验证。
+ */
+val exportJson: Json = Json {
+    prettyPrint = true
+    encodeDefaults = true
+    ignoreUnknownKeys = true
+}
+
+val importJson: Json = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+    coerceInputValues = true
+    encodeDefaults = true
+}

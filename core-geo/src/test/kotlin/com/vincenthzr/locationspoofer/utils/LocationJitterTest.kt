@@ -1,5 +1,6 @@
 package com.vincenthzr.locationspoofer.utils
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -31,6 +32,18 @@ class LocationJitterTest {
             // 慢漂移 1.83m + 中频游走 0.82m + 高频抖动 0.36m 的上界（3.01m ≈ 0.0000271°）
             assertTrue("lat 偏移超界: $dLat", abs(dLat) <= 0.0000271)
             assertTrue("lng 偏移超界: $dLng", abs(dLng) <= 0.0000271)
+        }
+    }
+
+    @Test
+    fun `drift radius is capped at 3 meters`() {
+        // 2026-11-20：偏移不出精度圈成为构造保证的前提——合成矢量半径硬封顶 3.0m
+        val jitter = LocationJitter()
+        val mPerDeg = 111_000.0
+        repeat(1000) {
+            val (dLat, dLng) = jitter.drift(1000.0 * it)
+            val r = sqrt(dLat * dLat + dLng * dLng) * mPerDeg
+            assertTrue("合成矢量半径 $r m 超出封顶 3.0m", r <= 3.0 + 1e-9)
         }
     }
 
@@ -113,6 +126,55 @@ class LocationJitterTest {
     }
 
     @Test
+    fun `offset never exceeds reported accuracy circle`() {
+        // 2026-11-20 构造保证：任意时刻 |drift(t)| ≤ accuracy(t)。
+        // 旧实现两者独立采样，SmoothNoise 值域 [-1,1] 使单轴最坏 3.01m/轴（矢量 ≈4.3m），
+        // 约 6% 时刻偏移落在自报精度圈 1.5~3.5m 外；改为耦合后逐时刻成立。
+        // 采样 24h@400ms（覆盖全部慢周期）+ 会话盐变体 + 旧版实测易超界的 adversarial 时刻。
+        val mPerDeg = 111_000.0
+        for (salt in listOf(0L, 0x5EEDL, -123456789L)) {
+            val jitter = LocationJitter(salt)
+            val n = 216_000 // 24h @ 400ms
+            for (i in 0 until n) {
+                val t = 1_700_000_000.0 + i * 0.4
+                val (dLat, dLng) = jitter.drift(t)
+                val r = sqrt(dLat * dLat + dLng * dLng) * mPerDeg
+                val acc = jitter.accuracy(t, true).toDouble()
+                assertTrue(
+                    "t=$t salt=$salt 偏移 $r m 超出自报精度 $acc m",
+                    r <= acc + 1e-6
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `accuracy is a monotone nondecreasing function of drift radius`() {
+        // ask 指定的映射形态：clamp(|drift|×k+基值)。半径单调递增的合成序列上，
+        // 精度映射必须单调不减（噪声项会破坏逐点单调，故实现不含独立精度噪声）。
+        val jitter = LocationJitter()
+        // 直接构造半径单调递增的时刻序列不可行（drift 由绝对时间决定），
+        // 改为验证映射本身：通过公开 API 反推——radius(t) 与 accuracy(t) 的序关系
+        // 在半径严格更大的时刻上必须保持。用 24h 网格找半径排序后校验精度同序（允许相等）。
+        val mPerDeg = 111_000.0
+        data class Sample(val r: Double, val acc: Double)
+        val samples = ArrayList<Sample>(2160)
+        for (i in 0 until 2160) { // 24h @ 40s
+            val t = 1_700_000_000.0 + i * 40.0
+            val (dLat, dLng) = jitter.drift(t)
+            samples.add(Sample(sqrt(dLat * dLat + dLng * dLng) * mPerDeg, jitter.accuracy(t, true).toDouble()))
+        }
+        val sorted = samples.sortedBy { it.r }
+        for (i in 1 until sorted.size) {
+            assertTrue(
+                "半径 ${sorted[i - 1].r} → 精度 ${sorted[i - 1].acc}，" +
+                    "更大半径 ${sorted[i].r} → 精度 ${sorted[i].acc} 变小",
+                sorted[i].acc >= sorted[i - 1].acc - 1e-9
+            )
+        }
+    }
+
+    @Test
     fun `accuracy disabled returns constant`() {
         val jitter = LocationJitter()
         repeat(100) { assertEquals(2.2f, jitter.accuracy(1_700_000_000.0 + it, false), 1e-6f) }
@@ -126,5 +188,97 @@ class LocationJitterTest {
         val before = jitter.drift(5_000.0)
         repeat(500) { jitter.accuracy(5_000.0 + it * 0.1, true) }
         assertEquals(before, jitter.drift(5_000.0))
+    }
+
+    // ------------------------------------------------ B32-F3 会话盐：派生与跨进程一致性
+
+    @Test
+    fun `same salt produces identical waveform across instances`() {
+        // 跨进程一致契约：同一会话盐 + 同一绝对时刻 ⇒ 任何实例（进程/通道）算出同一偏移。
+        val a = LocationJitter(0x5A17A1L)
+        val b = LocationJitter(0x5A17A1L)
+        for (i in 0 until 1000) {
+            val t = 1_700_000_000.0 + i * 0.4
+            assertEquals("t=$t 同盐不同实例偏移不一致", a.drift(t), b.drift(t))
+        }
+    }
+
+    @Test
+    fun `different salts produce different waveforms at the same instant`() {
+        // B32-F3 修复目标：盐=0 时所有实例共享旧硬编码种子（跨用户零熵指纹）。
+        // 不同用户（不同会话盐）在同一时刻的波形必须可区分。
+        val t = 1_700_000_000.0
+        val zero = LocationJitter(0L)
+        val s1 = LocationJitter(0x5A17A1L)
+        val s2 = LocationJitter(0x5A17A2L)
+        assertTrue("盐 1 波形与零盐相同", zero.drift(t) != s1.drift(t))
+        assertTrue("盐 2 波形与盐 1 相同", s1.drift(t) != s2.drift(t))
+        // 盐=0 仍是合法构造（旧硬编码种子），不抛异常、确定
+        assertEquals(zero.drift(t), LocationJitter(0L).drift(t))
+    }
+
+    @Test
+    fun `seedFor mixes salt with high and low halves`() {
+        // seedFor = base xor salt xor (salt ushr 32)：32 位盐只动低半区的话，
+        // 高半区种子不变会弱化熵混合；公式对高低半区都生效。
+        val base = 0x5EEDA1L
+        assertEquals(base, LocationJitter.seedFor(base, 0L))
+        val salt32 = 0x1234_5678L
+        assertEquals(base xor salt32, LocationJitter.seedFor(base, salt32))
+        val salt64 = (0x9ABCDEF0L shl 32) or 0x1234_5678L
+        assertEquals(base xor salt64 xor (salt64 ushr 32), LocationJitter.seedFor(base, salt64))
+    }
+
+    // ------------------------------------------------ B32-F3 会话盐：缺盐兜底语义
+
+    @Test
+    fun `session salt reads config salt verbatim`() {
+        val salt = 0x1234_5678_9ABC_DEF0L
+        val cfg = JSONObject().put("session_salt", salt)
+        assertEquals(salt, LocationJitter.sessionSalt(cfg))
+        // 有盐时 start_timestamp 不参与（App 侧已在启动时合成）
+        cfg.put("start_timestamp", 1_700_000_000_000L)
+        assertEquals(salt, LocationJitter.sessionSalt(cfg))
+    }
+
+    @Test
+    fun `missing salt falls back to start_timestamp derivation not zero`() {
+        // 缺盐配置（旧版本 App 写的）：兜底 = start_timestamp xor 固定混合盐，不退回 0L——
+        // 盐=0 时 seedFor 退化为旧硬编码种子，等于未修。
+        val start = 1_700_000_000_000L
+        val cfg = JSONObject().put("start_timestamp", start)
+        val salt = LocationJitter.sessionSalt(cfg)
+        assertTrue("兜底盐不应为 0", salt != 0L)
+        assertTrue("兜底盐不应等于裸 start_timestamp", salt != start)
+        // 同一配置重复派生同一盐：跨进程一致（Hook 进程各自从同一配置算出同一盐）
+        assertEquals(salt, LocationJitter.sessionSalt(JSONObject(cfg.toString())))
+        assertEquals(salt, LocationJitter.sessionSalt(JSONObject().put("start_timestamp", start)))
+        // 不同会话起始时刻派生不同盐：会话间有熵
+        assertTrue(
+            "不同 start_timestamp 派生出相同兜底盐",
+            salt != LocationJitter.sessionSalt(JSONObject().put("start_timestamp", start + 1))
+        )
+        // 显式 session_salt=0（异常配置）视为缺盐，走兜底
+        assertEquals(
+            salt,
+            LocationJitter.sessionSalt(
+                JSONObject().put("session_salt", 0L).put("start_timestamp", start)
+            )
+        )
+        // null 配置也走兜底且非零（消费端在配置到达前被调用时不崩、不退回零熵）
+        assertTrue(LocationJitter.sessionSalt(null) != 0L)
+    }
+
+    @Test
+    fun `fallback salt yields waveform distinct from zero-salt hardcoded seeds`() {
+        // 兜底盐必须与盐=0（旧硬编码种子）的波形不同——否则兜底等于未修
+        val cfg = JSONObject().put("start_timestamp", 1_700_000_000_000L)
+        val fallback = LocationJitter(LocationJitter.sessionSalt(cfg))
+        val zero = LocationJitter()
+        for (i in 0 until 2000) {
+            val t = 1_700_000_000.0 + i * 0.4
+            if (fallback.drift(t) != zero.drift(t)) return
+        }
+        org.junit.Assert.fail("缺盐兜底波形与零盐硬编码种子在 2000 个采样点上全部相同")
     }
 }

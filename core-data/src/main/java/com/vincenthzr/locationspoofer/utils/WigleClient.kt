@@ -1,14 +1,24 @@
 package com.vincenthzr.locationspoofer.utils
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 class WigleClient {
-    private val client = OkHttpClient()
+    /** 显式超时 + callTimeout：不再无限阻塞启动流程（B28-X1/B28-F5） */
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
 
     companion object {
         private val NAME_AND_TOKEN = Regex("^[^:\\s]+:[^:\\s]+$")
@@ -25,6 +35,23 @@ class WigleClient {
         }
     }
 
+    /**
+     * enqueue + suspendCancellableCoroutine：协程取消时 cancel 底层 Call；
+     * 失败返回 null（调用方统一按 NETWORK 处理）。
+     */
+    private suspend fun Call.awaitResponse(): okhttp3.Response? = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { cancel() } }
+        enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: Call, e: java.io.IOException) {
+                if (cont.isActive) cont.resume(null)
+            }
+
+            override fun onResponse(call: Call, response: okhttp3.Response) {
+                if (cont.isActive) cont.resume(response)
+            }
+        })
+    }
+
     /** 检测 Token（调用 /profile/user 接口） */
     suspend fun validateToken(token: String): TokenCheck = withContext(Dispatchers.IO) {
         val auth = authToken(token) ?: return@withContext TokenCheck.BAD_FORMAT
@@ -34,11 +61,12 @@ class WigleClient {
                 .addHeader("Authorization", "Basic $auth")
                 .addHeader("Accept", "application/json")
                 .build()
-            client.newCall(request).execute().use { response ->
+            val response = client.newCall(request).awaitResponse() ?: return@withContext TokenCheck.NETWORK_ERROR
+            response.use { r ->
                 when {
-                    response.code == 401 || response.code == 403 -> TokenCheck.INVALID
-                    !response.isSuccessful -> TokenCheck.NETWORK_ERROR
-                    JSONObject(response.body?.string().orEmpty()).optBoolean("success") -> TokenCheck.VALID
+                    r.code == 401 || r.code == 403 -> TokenCheck.INVALID
+                    !r.isSuccessful -> TokenCheck.NETWORK_ERROR
+                    JSONObject(r.body?.string().orEmpty()).optBoolean("success") -> TokenCheck.VALID
                     else -> TokenCheck.INVALID
                 }
             }
@@ -61,13 +89,14 @@ class WigleClient {
                 .build()
 
             try {
-                client.newCall(request).execute().use { response ->
+                val response = client.newCall(request).awaitResponse() ?: return@withContext OnlineLookup.Failed(OnlineLookup.FailReason.NETWORK)
+                response.use { r ->
                     when {
-                        response.code == 401 || response.code == 403 -> OnlineLookup.Unauthorized
-                        response.code == 429 -> OnlineLookup.Failed(OnlineLookup.FailReason.RATE_LIMITED)
-                        !response.isSuccessful -> OnlineLookup.Failed(OnlineLookup.FailReason.SERVER_ERROR, response.code)
+                        r.code == 401 || r.code == 403 -> OnlineLookup.Unauthorized
+                        r.code == 429 -> OnlineLookup.Failed(OnlineLookup.FailReason.RATE_LIMITED)
+                        !r.isSuccessful -> OnlineLookup.Failed(OnlineLookup.FailReason.SERVER_ERROR, r.code)
                         else -> {
-                            val results = JSONObject(response.body?.string().orEmpty()).optJSONArray("results")
+                            val results = JSONObject(r.body?.string().orEmpty()).optJSONArray("results")
                             val wifiList = JSONArray()
                             for (i in 0 until (results?.length() ?: 0)) {
                                 if (wifiList.length() >= 10) break

@@ -25,6 +25,12 @@ enum class TokenCheck {
     /** 格式不对（WiGLE 只填了 API Token、没有 API 名），没有发请求 */
     BAD_FORMAT,
 
+    /** 服务器可达但限流（HTTP 429），无法判断 Key 是否有效（B28-F2） */
+    RATE_LIMITED,
+
+    /** 服务器可达但返回 5xx，无法判断 Key 是否有效（B28-F2） */
+    SERVER_ERROR,
+
     /** 连不上服务器，无法判断 */
     NETWORK_ERROR
 }

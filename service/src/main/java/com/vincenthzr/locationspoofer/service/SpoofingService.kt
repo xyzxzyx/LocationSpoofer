@@ -41,6 +41,9 @@ class SpoofingService : Service() {
     companion object {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
+
+        /** 绑定对账：会话在跑时切换 mock 推送分支，不重建通知（startForeground 会在服务已在跑时更新通知） */
+        const val ACTION_RECONFIGURE = "ACTION_RECONFIGURE"
         const val EXTRA_LAT = "EXTRA_LAT"
         const val EXTRA_LNG = "EXTRA_LNG"
         const val EXTRA_MOCK_MODE = "EXTRA_MOCK_MODE"
@@ -73,11 +76,22 @@ class SpoofingService : Service() {
                 }
             }
 
+            ACTION_RECONFIGURE -> {
+                val mockMode = intent.getBooleanExtra(EXTRA_MOCK_MODE, false)
+                when {
+                    isRunning && mockMode -> startMockPushing()
+                    isRunning -> stopMockPushing()
+                    // 服务没跑（会话其实已停）：只切换推送分支没有意义，直接收尾
+                    else -> stopSpoofing()
+                }
+            }
+
             ACTION_STOP -> stopSpoofing()
         }
         // 被系统回收后重启时重新投递上次的 ACTION_START，通知和停止按钮跟着恢复；
-        // START_STICKY 重启时 intent 为空，模拟还在跑却没有通知
-        return START_REDELIVER_INTENT
+        // START_STICKY 重启时 intent 为空，模拟还在跑却没有通知。
+        // RECONFIGURE 是一次性修正指令，不随进程重启重投，避免对账指令被误当启动意图。
+        return if (intent?.action == ACTION_RECONFIGURE) START_NOT_STICKY else START_REDELIVER_INTENT
     }
 
     @SuppressLint("WakelockTimeout")
@@ -178,6 +192,11 @@ class SpoofingService : Service() {
         } catch (e: SecurityException) {
             android.util.Log.e("SpoofingService", "Mock location not allowed", e)
             abortMockMode(this, R.string.mock_location_not_allowed)
+            return
+        } catch (e: Throwable) {
+            // addProvider 重试耗尽后失败已上抛：与 SecurityException 同样收尾并给用户可见提示
+            android.util.Log.e("SpoofingService", "Could not register mock providers", e)
+            abortMockMode(this, R.string.mock_start_background_failed)
             return
         }
         mockPusher = pusher

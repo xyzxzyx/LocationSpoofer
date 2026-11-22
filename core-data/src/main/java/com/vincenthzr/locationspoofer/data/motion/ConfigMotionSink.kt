@@ -49,7 +49,10 @@ class ConfigMotionSink(
         distanceOffset: Double,
         stopAtDestination: Boolean
     ) {
-        val routeArray = JSONArray().apply { points.forEach { put(JSONObject().put("lat", it.lat).put("lng", it.lng)) } }
+        // 序列化补 wait_sec：红绿灯停留信息随路线下发（Xposed 端 RoutePath 按它实现停留）
+        val routeArray = JSONArray().apply {
+            points.forEach { put(JSONObject().put("lat", it.lat).put("lng", it.lng).put("wait_sec", it.waitSec)) }
+        }
         patchWithRetry { json ->
             configManager.putPosition(json, lat, lng)
             json.put("is_route_mode", true)
@@ -63,7 +66,12 @@ class ConfigMotionSink(
         }
     }
 
-    override suspend fun saveRoute(name: String, points: List<RoutePoint>) {
+    /** 失败返回 false：悬浮窗的 lifecycleScope.launch 里不会再有未捕获异常崩进程 */
+    override suspend fun saveRoute(name: String, points: List<RoutePoint>): Boolean = try {
         locationRepository.insertSavedRoute(name, points)
+        true
+    } catch (e: Exception) {
+        android.util.Log.e("ConfigMotionSink", "saveRoute failed", e)
+        false
     }
 }
