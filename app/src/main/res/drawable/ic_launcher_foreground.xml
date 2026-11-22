@@ -1,6 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 启动器图标前景：沿用原来的系统定位准星图（@android:drawable/ic_menu_mylocation），
-     缩进到自适应图标的安全区内，避免被圆形 / 圆角遮罩裁掉 -->
-<inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:drawable="@android:drawable/ic_menu_mylocation"
-    android:inset="26%" />
+<!-- 启动器图标前景：项目自带的矢量定位针（B21-F4/B22-F1/B22-X2）。
+     之前引用 @android:drawable/ic_menu_mylocation 是 96x96 半透明位图：
+     上采样发糊、叠在白底上发灰、themed icon 偏淡。现改为 108dp/108
+     viewport 的自绘 vector：品牌深蓝不透明底圆 + 不透明白描边定位针，
+     所有颜色均不透明（无半透明像素发灰），且全部白色元素落在深蓝底圆
+     内、整体处于自适应图标 66dp 安全区（中心 54,54、半径 33）内，
+     foreground 与 monochrome 主题图标在放大/主题化下均清晰。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 底衬圆形：品牌深蓝纯色 #1565C0，圆心 (54,54)、r=30，处于安全区内 -->
+    <path
+        android:pathData="M54,54 m-30,0 a30,30 0 1,1 60,0 a30,30 0 1,1 -60,0"
+        android:fillColor="#1565C0" />
+    <!-- 定位针外环（准星）：仅白描边、无填充；环心 (54,44)，含描边环带 r=10..14 -->
+    <path
+        android:pathData="M54,44 m-12,0 a12,12 0 1,1 24,0 a12,12 0 1,1 -24,0"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4" />
+    <!-- 定位针中心点：实心白 -->
+    <path
+        android:pathData="M54,44 m-5,0 a5,5 0 1,1 10,0 a5,5 0 1,1 -10,0"
+        android:fillColor="#FFFFFF" />
+    <!-- 定位针侧边：自环带向下收束到针尖 (54,72)，仅白描边、无填充 -->
+    <path
+        android:pathData="M46,52 C46,62 54,72 54,72 C54,72 62,62 62,52"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round" />
+</vector>

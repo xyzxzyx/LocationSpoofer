@@ -7,11 +7,9 @@
 -keep interface de.robv.android.xposed.** { *; }
 -keep class io.github.libxposed.** { *; }
 -keep interface io.github.libxposed.** { *; }
--keep class com.vincenthzr.locationspoofer.xposed.** { *; }
-# libshadowhook.so 的 JNI_OnLoad 向 com.bytedance.shadowhook.ShadowHook
-# RegisterNatives 13 个方法；类名/方法名被 R8 重命名会导致注册失败
-# （JNI_OnLoad 返回 -1 并被 linker 缓存，之后所有加载路径都失败）
--keep class com.bytedance.shadowhook.** { *; }
+# :xposed 模块的 keep 规则（入口 LocationHooker）已迁至 xposed/consumer-rules.pro，
+# 经 consumerProguardFiles 随模块传递给本模块的 R8，不再寄生于本文件（避免 :app
+# R8 配置重构/新增消费方时静默丢失）。
 # libxposed-api 在 :xposed 模块里是 compileOnly（由 LSPosed 框架在运行时提供，不打进 APK），
 # compileOnly 依赖不会传递给依赖方 :app 的 R8，所以这里需要显式 -dontwarn 而不是仅靠 -keep。
 -dontwarn io.github.libxposed.api.**

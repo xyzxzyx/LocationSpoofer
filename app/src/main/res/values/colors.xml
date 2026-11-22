@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 与 app-ui 里 AppColors.LightBg / DarkBg 保持一致，启动画面和进入界面后的底色才不会跳一下 -->
+    <!-- 与 app-ui 里 AppColors.LightBg / DarkBg 保持一致，启动画面和进入界面后的底色不会跳一下。
+         仅随系统 uiMode 解析：API 26–30 上应用内手动选深色时，MainActivity 会在首帧前直接
+         setBackgroundDrawable 成 DarkBg（B22-F3），与本值同源（LightBg），不会先亮后暗。 -->
     <color name="window_background">#FFF6F8FA</color>
     <color name="splash_icon_background">#FFFFFFFF</color>
 </resources>

@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 深色窗口底色（DarkBg）：仅随系统 uiMode 解析。API 26–30 上应用内手动选深色时，
+         窗口底色由 MainActivity 首帧前 setBackgroundDrawable 直接上色（B22-F3），
+         色值与本文件一致，不另起一套。 -->
     <color name="window_background">#FF0D1117</color>
     <color name="splash_icon_background">#FFFFFFFF</color>
 </resources>

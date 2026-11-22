@@ -109,10 +109,6 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
-        // 必须保留解压式打包：liblocation_accel.so 由 system_server 里的模块加载器加载
-        // （LSPosed 注入的 system_server 命名空间加载不了 APK 内嵌 so，且 PM 不解压时
-        // /data/app/<pkg>/lib/arm64/ 下没有兜底文件），extractNativeLibs=false 会直接导致
-        // "hookSystemAccel: IllegalStateException: native load failed"（HyperOS 4.0.5 真机实证）
         jniLibs {
             useLegacyPackaging = true
         }
@@ -126,6 +122,37 @@ kotlin {
             "-Xskip-metadata-version-check"
         )
     }
+}
+
+// 双源一致性校验（B31-X2/B31-F1）：APP_PACKAGE_NAME 常量与 applicationId 必须一致，
+// 任何一侧改动而另一侧未同步时构建期直接失败，不再靠注释提醒。
+// applicationId 在此不再第三份硬编码：配置期直接读 android 块的 defaultConfig.applicationId
+// （本模块无 productFlavors、buildTypes 无 applicationIdSuffix，该值即所有变体唯一的
+// applicationId）。这样 applicationId 单独改动时本任务立即失败，不会像旧写法
+// （val appid = "..." 字面量比对）那样漏检。
+tasks.register("verifyAppIdentity") {
+    // 配置期取值并捕获进任务，doLast 内不再触碰 Project（兼容 configuration cache）
+    val applicationId = android.defaultConfig.applicationId
+        ?: throw GradleException(
+            "app/build.gradle.kts 的 android.defaultConfig 未设置 applicationId，无法校验 APP_PACKAGE_NAME 双源一致性"
+        )
+    val identityFile = rootProject.file("core-geo/src/main/kotlin/com/vincenthzr/locationspoofer/AppIdentity.kt")
+    inputs.file(identityFile)
+    doLast {
+        val identityText = identityFile.readText()
+        val match = Regex("""APP_PACKAGE_NAME\s*=\s*"([^"]+)"""").find(identityText)
+        val constant = match?.groupValues?.get(1)
+            ?: throw GradleException(
+                "未能在 ${identityFile.path} 中解析出 APP_PACKAGE_NAME 常量（期望形如：const val APP_PACKAGE_NAME = \"...\")"
+            )
+        require(constant == applicationId) {
+            "APP_PACKAGE_NAME($constant) != applicationId($applicationId): 修改包名时必须同时更新 " +
+                "core-geo/src/main/kotlin/com/vincenthzr/locationspoofer/AppIdentity.kt 与本文件 android.defaultConfig.applicationId"
+        }
+    }
+}
+tasks.matching { it.name in setOf("preBuild") }.configureEach {
+    dependsOn("verifyAppIdentity")
 }
 
 dependencies {
