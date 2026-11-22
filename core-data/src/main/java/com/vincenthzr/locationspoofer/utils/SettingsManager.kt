@@ -268,6 +268,24 @@ class SettingsManager(context: Context) {
         get() = prefs.getInt("speed_fluctuation_pct", MotionRealism.DEFAULT_SPEED_FLUCTUATION_PCT)
         set(value) = prefs.edit().putInt("speed_fluctuation_pct", value).apply()
 
+    /** system_server 侧定位注入周期（毫秒），缺省 400 = 现行行为；越界值读取时回落缺省（InjectCadence 同口径） */
+    var heartbeatIntervalMs: Long
+        get() {
+            val v = prefs.getLong("heartbeat_interval_ms", InjectCadence.DEFAULT_HEARTBEAT_INTERVAL_MS)
+            return if (v in InjectCadence.MIN_HEARTBEAT_INTERVAL_MS..InjectCadence.MAX_HEARTBEAT_INTERVAL_MS) v
+            else InjectCadence.DEFAULT_HEARTBEAT_INTERVAL_MS
+        }
+        set(value) = prefs.edit().putLong("heartbeat_interval_ms", value).apply()
+
+    /** App 侧定位推送周期（毫秒），缺省 1000 = 现行行为；越界值读取时回落缺省 */
+    var motionTickMs: Long
+        get() {
+            val v = prefs.getLong("motion_tick_ms", InjectCadence.DEFAULT_MOTION_TICK_MS)
+            return if (v in InjectCadence.MIN_MOTION_TICK_MS..InjectCadence.MAX_MOTION_TICK_MS) v
+            else InjectCadence.DEFAULT_MOTION_TICK_MS
+        }
+        set(value) = prefs.edit().putLong("motion_tick_ms", value).apply()
+
     /** 录制的个人步态模板（GaitTemplate.encode() 的结果），空串表示未录制 */
     var gaitTemplate: String
         get() = prefs.getString("gait_template", "") ?: ""

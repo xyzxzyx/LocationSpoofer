@@ -114,6 +114,13 @@ private val activePendingIntents = ConcurrentHashMap<android.app.PendingIntent, 
 @Volatile
 private var isHeartbeatTimerStarted = false
 
+/**
+ * 静止降频状态机（InjectCadence.StationaryThrottle）：心跳保持 400ms 固定触拍（Timer period 不可变，
+ * 不重建 Timer），注入分支据此决定本触拍是否执行。仅心跳 TimerTask 线程访问，无需加锁。
+ * 热重载随各代 classloader 重新实例化，状态自然归位。
+ */
+private val heartbeatInjectThrottle = com.vincenthzr.locationspoofer.utils.InjectCadence.StationaryThrottle()
+
 /** Flatten module-defined registrations into bootstrap arrays before handing them to new code. */
 internal fun saveSystemLocationReloadState(): Array<Any> = arrayOf(
     activeListenerBinders.mapTo(java.util.ArrayList()) { (binder, info) ->
@@ -647,15 +654,33 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                     tryHookPendingSystemServices(classLoader)
                 } catch (_: Throwable) {}
 
-                // 0. 全局模式：每秒向系统 GPS provider 注入一帧伪造 GNSS 定位，不依赖是否抓到了目标 App 的监听
-                try {
-                    injectGnssFixIntoSystem(classLoader)
-                } catch (_: Throwable) {}
+                // 0/0.1 注入门控（InjectCadence）：config 周期可配（缺省 400 = 旧行为）+ 静止自适应降频。
+                // 取不到 config/motion 按"应注入"处理——会话未启动时保持旧行为，不让降频逻辑影响 inactive 态。
+                val injectDue = try {
+                    val cfg = readConfig()
+                    if (cfg == null || !cfg.optBoolean("active", false)) {
+                        true
+                    } else {
+                        val spd = getCurrentSpoofedMotion("WGS-84")?.speed
+                        val cfgInterval = com.vincenthzr.locationspoofer.utils.InjectCadence.heartbeatIntervalMs(cfg)
+                        heartbeatInjectThrottle.onTick(spd, android.os.SystemClock.elapsedRealtime(), cfgInterval)
+                    }
+                } catch (_: Throwable) {
+                    true
+                }
+                if (injectDue) {
+                    // 0. 全局模式：按配置周期向系统 GPS provider 注入一帧伪造 GNSS 定位（缺省 400ms = 旧行为，
+                    // 静止时经 StationaryThrottle 放宽到 1.5s），不依赖是否抓到了目标 App 的监听器
+                    try {
+                        injectGnssFixIntoSystem(classLoader)
+                    } catch (_: Throwable) {}
 
-                // 0.1 OEM 双源矛盾：向 network/fused 注入同源伪造帧，让豁免中的 GMS 融合输入与伪造 GPS 同步
-                try {
-                    injectGmsNetworkFusedFix(classLoader)
-                } catch (_: Throwable) {}
+                    // 0.1 OEM 双源矛盾图：向 network/fused 注入同源伪造帧，让幸免中的 GMS 融合输入与伪造 GPS 同源
+                    try {
+                        injectGmsNetworkFusedFix(classLoader)
+                    } catch (_: Throwable) {}
+                }
+
 
                 // 0.5 目标进程保活（必须在"无监听器就 return"之前：目标被杀时监听器恰好全空，
                 // 这正是需要拉活的时刻）。system_context 作为调用方不受 BG-FGS 启动限制。

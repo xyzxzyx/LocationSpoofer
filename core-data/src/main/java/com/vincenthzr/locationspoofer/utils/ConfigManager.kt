@@ -296,6 +296,9 @@ class ConfigManager(private val context: Context, private val rootManager: RootM
         json.put("speed_fluctuation_pct", SpoofingState.speedFluctuationPct.takeIf { it >= 0 } ?: settingsManager.speedFluctuationPct)
         json.put("gait_template", if (settingsManager.useGaitTemplate) settingsManager.gaitTemplate else "")
         json.put("altitude_variation_m", settingsManager.altitudeVariationM)
+        // 注入/推送节奏（InjectCadence）：缺省值等于旧行为（400/1000），旧配置无感
+        json.put("heartbeat_interval_ms", settingsManager.heartbeatIntervalMs)
+        json.put("motion_tick_ms", settingsManager.motionTickMs)
     }
 
     /** saveConfig 携带新地址的有界等待窗口；超过即沿用缓存地址发布，预取结果由下一笔写入补齐 */

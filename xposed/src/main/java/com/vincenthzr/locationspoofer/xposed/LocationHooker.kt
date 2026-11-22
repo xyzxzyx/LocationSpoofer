@@ -718,23 +718,33 @@ class LocationHooker : XposedModule() {
                         val workerThread = Thread.currentThread()
                         // 挂载重试退避（FIXES 2026-11-16）：候选全失败机型上每秒重扫 getAllStackTraces /
                         // deepScan 会给 system_server 持续周期性加压、失败日志刷屏——挂载成功一轮即复位，
-                        // 连续失败时 sleep 逐轮拉长（10s → 20s → … → 60s 封顶）；注册入口 hook 有幂等
+                        // 连续失败时重试间隔逐轮拉长（10s → 20s → … → 60s 封顶）；注册入口 hook 有幂等
                         // 护栏，退避只降低扫描与日志频率，不改变最终挂载结果
                         var serviceHookRetryDelayMs = 10_000L
                         val serviceHookMaxDelayMs = 60_000L
+                        // 挂载重试独立节拍：motion tick 可配置（InjectCadence.motionTickMs，缺省 1000 = 旧行为），
+                        // 不能再让挂载重试退避直接决定 sleep 时长——退避到 60s 会把推送周期也拖到 60s。
+                        // 每次循环 sleep 最小 tick，重试只在"距上次尝试 ≥ 当前退避值"时执行，退避语义不变。
+                        var lastServiceHookAttemptAt = 0L
                         while (configWorker === workerThread && !workerThread.isInterrupted) {
                             try {
-                                Thread.sleep(serviceHookRetryDelayMs)
+                                val motionTick = readConfig()
+                                    ?.let { com.vincenthzr.locationspoofer.utils.InjectCadence.motionTickMs(it) }
+                                    ?: com.vincenthzr.locationspoofer.utils.InjectCadence.DEFAULT_MOTION_TICK_MS
+                                Thread.sleep(motionTick)
                                 val newConfig = readConfig()
 
                                 // 若系统核心服务在初次加载时尚未初始化完成，在后台轮询线程中重试挂载，直至成功
                                 // isXxxProcess 标记只在 handleSystemProcess 里被置位，普通应用进程里这三个条件恒为 false
+                                // 重试节拍独立于 motion tick：距上次尝试 ≥ 当前退避值才再试，其余 tick 空转
+                                val nowElapsed = android.os.SystemClock.elapsedRealtime()
                                 val serviceHooksAttempted = (
                                     (isSystemServerProcess && !isWifiServiceHooked) ||
                                         (isPhoneProcessInstance && !isTelephonyServiceHooked) ||
                                         (isBluetoothProcessInstance && !isBluetoothServiceHooked)
                                     ) && currentClassLoader != null
-                                if (serviceHooksAttempted) {
+                                if (serviceHooksAttempted && nowElapsed - lastServiceHookAttemptAt >= serviceHookRetryDelayMs) {
+                                    lastServiceHookAttemptAt = nowElapsed
                                     var allSucceeded = true
                                     if (isSystemServerProcess && !isWifiServiceHooked && currentClassLoader != null) {
                                         try {
