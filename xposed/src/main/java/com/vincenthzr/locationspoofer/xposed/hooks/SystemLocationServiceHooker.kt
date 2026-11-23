@@ -663,7 +663,25 @@ private fun LocationHooker.startSystemLocationHeartbeat(classLoader: ClassLoader
                     } else {
                         val spd = getCurrentSpoofedMotion("WGS-84")?.speed
                         val cfgInterval = com.vincenthzr.locationspoofer.utils.InjectCadence.heartbeatIntervalMs(cfg)
-                        heartbeatInjectThrottle.onTick(spd, android.os.SystemClock.elapsedRealtime(), cfgInterval)
+                        val due = heartbeatInjectThrottle.onTick(spd, android.os.SystemClock.elapsedRealtime(), cfgInterval)
+                        // [INSTR-TEMP] 节奏探针累计：60 秒打印一条（配置周期/实际注入数/静止 tick 占比）
+                        val probeSec = System.currentTimeMillis() / 1000L
+                        if (probeSec % 60L == 0L && probeSec != cadenceProbeLastSec) {
+                            cadenceProbeLastSec = probeSec
+                            logLoc(
+                                "[Cadence] interval=${cfgInterval}ms injects/60s=${cadenceProbeInjects} " +
+                                    "stationaryTicks=${cadenceProbeStationaryTicks}/${cadenceProbeTotalTicks} " +
+                                    "speed=${spd}"
+                            )
+                            cadenceProbeInjects = 0
+                            cadenceProbeStationaryTicks = 0
+                            cadenceProbeTotalTicks = 0
+                        } else {
+                            cadenceProbeTotalTicks++
+                            if (due) cadenceProbeInjects++
+                            if (spd != null && spd <= com.vincenthzr.locationspoofer.utils.InjectCadence.STATIONARY_SPEED_THRESHOLD) cadenceProbeStationaryTicks++
+                        }
+                        due
                     }
                 } catch (_: Throwable) {
                     true
@@ -902,6 +920,12 @@ private val keepAliveStrikes = ConcurrentHashMap<Int, Int>()
 private val keepAliveDisabled = ConcurrentHashMap.newKeySet<Int>()
 /** [INSTR-TEMP] 保活探针去重：上次打印的秒 */
 private var lastKaProbeSec = 0L
+
+/** [INSTR-TEMP] 注入节奏探针（InjectCadence 排查用）：统计窗口内实际注入次数/静止档占比，60 秒打印一条 */
+private var cadenceProbeLastSec = 0L
+private var cadenceProbeInjects = 0
+private var cadenceProbeStationaryTicks = 0
+private var cadenceProbeTotalTicks = 0
 
 private var systemContextRef: android.content.Context? = null
 

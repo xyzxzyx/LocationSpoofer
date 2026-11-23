@@ -122,4 +122,29 @@ class InjectCadenceTest {
         }
         assertEquals(listOf(true, false, true, false, true, false), results)
     }
+
+    @Test
+    fun `timer jitter within tolerance does not drop injects at default cadence`() {
+        // 真机实测：Timer 触拍有 ±20~50ms 漂移，缺省 400/400 档严格 >= 会丢 ~16% 注入帧。
+        // 触拍间隔在 350~450ms 波动时（容差 100ms），每个触拍都应注入（旧行为契约）
+        val throttle = InjectCadence.StationaryThrottle()
+        var now = 0L
+        val jitteredTicks = longArrayOf(352, 448, 371, 409, 385, 431, 396, 367, 442, 398)
+        val results = jitteredTicks.map { delta ->
+            now += delta
+            throttle.onTick(1.5f, now, 400L)
+        }
+        assertTrue(results.all { it })
+    }
+
+    @Test
+    fun `tolerance does not cause double inject below tick period`() {
+        // 容差不能小于触拍周期导致同一节拍窗口双重注入：
+        // 配置周期 400ms、触拍 200ms（极端假设）时仍按 ~400ms 节奏注入而非每拍注入
+        val throttle = InjectCadence.StationaryThrottle()
+        // 播种：t=0 注入一帧
+        assertTrue(throttle.onTick(1.5f, 0L, 400L))
+        // 200ms 触拍：距上次 200ms < 400-100=300ms → 跳过
+        assertFalse(throttle.onTick(1.5f, 200L, 400L))
+    }
 }

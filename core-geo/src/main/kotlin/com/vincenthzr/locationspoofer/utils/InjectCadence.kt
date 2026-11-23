@@ -36,6 +36,14 @@ object InjectCadence {
     const val STATIONARY_HEARTBEAT_INTERVAL_MS = 1_500L
 
     /**
+     * 到期判定的抖动容差（毫秒）：system_server 里 Timer 触拍有 ±20~50ms 漂移，严格 >= 比较在
+     * "配置周期 == 触拍周期"（缺省 400/400）时会把提前到达的拍判为未到期而跳过，实测丢 ~16% 注入帧
+     * （违反缺省=旧行为契约）。容差取 100ms：< 触拍周期（不会在 400ms 节拍下产生双重注入），
+     * 且对 800/1500 等大周期档的注入间隔影响不超过一个触拍。
+     */
+    const val DUE_JITTER_TOLERANCE_MS = 100L
+
+    /**
      * 从 config JSON 读取 system 侧注入周期（毫秒）。缺省/越界一律回落缺省 400（旧行为）。
      */
     fun heartbeatIntervalMs(config: JSONObject?): Long {
@@ -84,7 +92,7 @@ object InjectCadence {
                 configIntervalMs
             }
             val last = lastInjectAt
-            val due = last == null || nowMs - last >= interval
+            val due = last == null || nowMs - last >= interval - DUE_JITTER_TOLERANCE_MS
             if (due) lastInjectAt = nowMs
             return due
         }
