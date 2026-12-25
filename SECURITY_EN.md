@@ -23,7 +23,7 @@ We take the security and stability of LocationSpoofer seriously. If you discover
 ### How to Report
 
 1. **GitHub Security Advisories (Preferred)**:
-   Please report security vulnerabilities privately via GitHub's [Private Vulnerability Reporting](https://github.com/hub66613/LocationSpoofer/security/advisories/new) feature on this repository.
+   Please report security vulnerabilities privately via GitHub's [Private Vulnerability Reporting](https://github.com/xyzxzyx/LocationSpoofer/security/advisories/new) feature on this repository.
 
 2. **Alternative Disclosure**:
    If private vulnerability reporting is unavailable, open an Issue without details and ask for a private contact.
